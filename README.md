@@ -5,19 +5,62 @@
 ## 功能模块
 
 ### 01-7x24h 实时财经快讯
-- 基于 **PyQt6** 的桌面悬浮窗应用，实时抓取新浪财经 7x24 滚动新闻
-- 支持全局热键（`Shift+Space`）呼出/隐藏、系统托盘驻留、迷你模式、新闻搜索与图片预览
-- ⚠️ **额外依赖**：`PyQt6`、`Pillow`、`keyboard`（见下方依赖说明）
-- ⚠️ **平台限制**：`keyboard` 库在 macOS 上需要辅助功能权限；Windows 上某些安全软件可能拦截全局热键
-- 自动去重机制，最大卡片数可配置（默认 1000），抓取间隔可配置（默认 600s，最低 10s）
+
+基于 **PyQt6** 的桌面悬浮窗应用，实时抓取新浪财经 7x24 滚动新闻。
+
+- 主窗口：标题栏「新浪快讯」（仅焦点切换 / 搜索 / 立即抓取 / 迷你模式 / 设置 / 关闭）+ 完整更新时间状态 + 虚拟滚动列表 + 状态栏
+- 迷你窗：右下角细长悬浮条，一次只看一条快讯，可一键切到**实盘盯盘**视图（9 个品种实时报价 + 折线图）
+- **标签展示与焦点筛选**：卡片头部与迷你窗时间行展示上游标签徽章（「焦点」琥珀色高亮）；默认**只显示焦点快讯**（依据 `tag` 中的「焦点」，上游 `top_value` / `is_focus` 实测恒为 0），可一键切到全部
+- 焦点筛选开关：标题栏按钮、迷你窗按钮栏、右键菜单、托盘菜单、设置窗口均可切换，状态自动保存
+- 迷你窗位置序号按时间正序编号：最新显示 `N/N`（最大），最旧显示 `1/N`；悬停上下翻页按钮可长按持续连翻
+- 平时按设置透明度淡化，鼠标悬停或拿到焦点时**完全不透明**（窗口透明度 + 纯色底板双重保证），不强制置顶
+- 文字与拖动分离：点在正文实际字符上只选字/复制（`Ctrl+A` / `Ctrl+C` 高亮复制），正文空白、时间行、按钮栏空白处按下即可拖动窗口
+- 全局热键 `Shift+Space` 显隐；系统托盘驻留；`Ctrl+F` 即时搜索
+- 列表**虚拟化**：历史保留 1000 条，但同时只渲染十几个控件，滚动不卡
+- 状态栏显示连接状态、上次更新时间、新增条数、总数与未读数；**断网会明确提示原因**，不再静默显示"暂无新闻"
+- 新快讯从顶部插入时**保持当前阅读位置不跳**
+- 网络层带连接复用、自动重试与指数退避；代理返回异常状态码时自动降级直连；连续失败时自动拉长轮询间隔
+- ⚠️ **额外依赖**：`PyQt6`、`keyboard`（见下方依赖说明）
+- ⚠️ **平台限制**：`keyboard` 在 macOS 上需要辅助功能权限；Windows 上某些安全软件可能拦截全局热键（被拦截时应用仍可正常启动，只是没有全局热键，状态栏会提示）
+
+**快捷键**
+
+| 按键 | 作用 |
+|------|------|
+| `Shift+Space` | 全局显示 / 隐藏（可在 `xinlang_news_fetcher.py` 顶部修改） |
+| `Ctrl+F` | 打开 / 关闭搜索（输入即搜，回车跳下一个命中） |
+| `Ctrl+Shift+F` | 切换「仅焦点快讯 / 全部快讯」（默认仅焦点） |
+| `Ctrl+R` | 立即抓取一次 |
+| `Ctrl+M` | 进入 / 退出迷你模式 |
+| `Ctrl+A` / `Ctrl+C` | 迷你窗全选正文 / 复制选中文字 |
+| `Ctrl+,` | 打开设置 |
+| `↑` `↓` `PgUp` `PgDn` `Home` `End` | 列表滚动（迷你窗内 `↑`/`↓` 为翻页） |
+| `Esc` | 关闭搜索条 |
+
+**本地打包**（仓库中**不包含** `dist/` 构建产物）
+
+```bash
+pip install pyinstaller
+cd 01-7x24h
+pyinstaller XinlangNews.spec
+# 产物：01-7x24h/dist/XinlangNews.exe
+```
+
+**运行冒烟测试**（完全离线，使用假客户端）
+
+```bash
+cd 01-7x24h
+python gui_smoke_test.py
+```
 
 ### 02-Job-Tool 工作评估系统
-- **雷达图评估工具** — 基于 Vue 3 + ECharts 5，支持自定义评估维度（福利待遇、通勤、发展、团队氛围等），多份工作多维度对比评分，浏览器直接打开即可使用
-- **Coze 审核工作流** — 基于 Coze 工作流的自动化内容审核流水线，内置递归 JSON 解析工具
-- **职位评估 Prompt** — 职位评估提示词模板
-- **Career Agent** — 基于 Coze Agent 的职业规划助手
+
+- **Coze 审核工作流** — 基于 Coze 工作流的自动化内容审核流水线，内置递归 JSON 解析工具（`A_coze_workflow.py`）
+- **职位评估 Prompt** — 职位评估提示词模板（`B_prompt_职位评估.md`）
+- **Career Agent** — 基于 Coze Agent 的职业规划助手（`C-Agent/`），含 DeepSeek 版本
 
 ### 03-Home-Debt 家债管理系统
+
 - 基于 **Vue 3 + Vue Router** 的家债可视化工具，展示当期与往期家债
 - 自动按到期日划分当期/往期，计算出资人当前应收本息
 - 移动端友好，支持左右滑动切换标签
@@ -25,18 +68,18 @@
 - 🌐 **在线访问**：https://splendidzheng1.github.io/AI-Kit/03-Home-Debt/
 
 ### 04-Leet-Code LeetCode 题解
+
 - LeetCode 算法题解答归档，共 36 题（35 道 TypeScript + 1 道 C++）
 - 涵盖树、链表、数组、字符串、动态规划、贪心、图/BFS 等常见题型
 - 文件命名格式：`题号.题目名称.语言后缀`（如 `2.两数相加.ts`、`3275.第-k-近障碍物查询.cpp`）
-- 📁 **源码**：`04-Leet-Code/`（原 LeetCode 仓库题解已归档至此）
 
 ### 05-WeChat-Auto 微信单删检测 / 按名单清理
+
 - 基于 **uiautomator2** 的安卓微信自动化工具（原项目代号 `B-UiAutomation`）
 - 用 ¥0.01 转账探测找出疑似单删好友（不输入支付密码），并可按名单批量删除
 - 三种模式：`smoke`（连接自检）、`scan`（转账探测生成名单）、`purge`（按名单删除）、`clear`（清空记录）
 - ⚠️ **平台限制**：需 Windows + Python 3.10+ + USB 调试的安卓手机；操作涉及真实微信界面与好友关系，请自担风控与误删风险
 - ⚠️ **隐私**：`data/`（单删名单、删除结果等）与 `screenshots/` 含个人数据，已加入 `.gitignore` 绝不入库
-- 📁 **源码**：`05-WeChat-Auto/`
 
 ---
 
@@ -58,31 +101,30 @@ pip install -r requirements.txt
 ### 3. 运行工具
 
 **财经快讯监控**
+
 ```bash
 python 01-7x24h/xinlang_news_fetcher.py
 ```
 
-**工作评估系统**
-```bash
-# 直接在浏览器中打开
-open 02-Job-Tool/index.html
-```
-
 **Coze 审核工作流**
+
 ```bash
 # 先设置环境变量
 export COZE_API_TOKEN="your_coze_api_token"
 python 02-Job-Tool/A_coze_workflow.py
 ```
 
-**封装版财经快讯（桌面悬浮窗）**
+**Career Agent**
+
 ```bash
-# 需要额外安装 PyQt6、Pillow、keyboard
-pip install PyQt6 Pillow keyboard
-python 01-7x24h/xinlang_news_fetcher.py
+cd 02-Job-Tool/C-Agent
+cp .env.example .env   # 填入自己的 API Key
+pip install -r requirements.txt
+python Agent_Career.py
 ```
 
 **家债管理系统**
+
 ```bash
 # 在线访问（构建产物已部署到 GitHub Pages）
 # https://splendidzheng1.github.io/AI-Kit/03-Home-Debt/
@@ -100,11 +142,11 @@ npm run build    # 构建到 source/dist，再覆盖到 03-Home-Debt/ 根目录
 
 | 类别 | 技术 |
 |------|------|
-| 后端/脚本 | Python 3.8+ |
-| HTTP 请求 | requests |
-| AI 平台 | Coze (cozepy) |
+| 后端/脚本 | Python 3.10+ |
+| HTTP 请求 | requests（Session + urllib3 Retry） |
+| AI 平台 | Coze (cozepy)、OpenAI 兼容接口 |
 | 前端可视化 | Vue 3, ECharts 5 |
-| 桌面 GUI | PyQt6, Pillow |
+| 桌面 GUI | PyQt6 |
 | 移动端自动化 | uiautomator2, adbutils |
 | 算法题解 | TypeScript, C++ |
 
@@ -114,42 +156,38 @@ npm run build    # 构建到 source/dist，再覆盖到 03-Home-Debt/ 根目录
 
 ```
 AI-Kit/
-├── 01-7x24h/               # 实时财经快讯
-│   ├── xinlang_news_fetcher.py
-│   ├── XinlangNews.spec     # PyInstaller 打包配置
-│   └── dist/                # 构建产物（XinlangNews.exe）
-├── 02-Job-Tool/            # 工作评估系统 + AI 审核工作流
-│   ├── index.html           # 雷达图评估工具（Vue 3 + ECharts 5）
-│   ├── A_coze_workflow.py   # Coze 审核工作流
-│   ├── B_prompt_职位评估.md  # 职位评估 Prompt
-│   └── C-Agent/             # Career Agent
+├── 01-7x24h/                     # 实时财经快讯（入口 + app/ 包）
+│   ├── xinlang_news_fetcher.py   # 入口与兼容门面
+│   ├── gui_smoke_test.py         # 冒烟测试（离线）
+│   ├── XinlangNews.spec          # PyInstaller 打包配置
+│   └── app/
+│       ├── theme.py              # 设计令牌 + 全局样式表
+│       ├── config.py             # 配置读写与边界校验
+│       ├── logging_setup.py      # 滚动日志
+│       ├── models.py             # 新闻 / 行情解析（纯函数）
+│       ├── net.py                # HTTP 层（连接复用 / 重试 / 退避）
+│       ├── workers.py            # 后台抓取线程
+│       ├── icons.py              # QPainter 矢量图标
+│       ├── widgets/              # 卡片、虚拟列表、标题栏、状态栏
+│       └── windows/              # 主窗口 / 迷你窗 / 设置对话框
+├── 02-Job-Tool/                  # Coze 审核工作流 + Career Agent
+│   ├── A_coze_workflow.py
+│   ├── B_prompt_职位评估.md
+│   └── C-Agent/
 │       ├── Agent_Career.py
-│       └── career_input_template.json
-├── 03-Home-Debt/           # 家债管理系统
-│   ├── index.html          # 构建产物（Pages 访问入口）
-│   ├── favicon.svg
-│   ├── assets/             # 构建产物（JS/CSS）
-│   └── source/             # 完整 Vue 3 源码
-│       ├── src/
-│       ├── public/
-│       ├── package.json
-│       └── vite.config.js
-├── 04-Leet-Code/           # LeetCode 题解归档（36 题，TS/C++）
-│   ├── *.ts                # TypeScript 题解
-│   ├── *.cpp               # C++ 题解
-│   └── .gitattributes
-├── 05-WeChat-Auto/        # 微信单删检测 / 按名单清理（uiautomator2）
-│   ├── main.py            # 入口：smoke / scan / purge / clear 模式
-│   ├── detector.py        # 转账探测单删逻辑
-│   ├── device.py          # 设备/控件操作封装
-│   ├── config.py          # 配置
-│   ├── io_util.py         # IO 工具
-│   ├── log_util.py        # 日志工具
-│   ├── debug_ui.py        # 控件树调试
-│   ├── requirements.txt   # uiautomator2 / adbutils
-│   ├── tests/             # 测试（占位）
-│   ├── data/              # 运行产物（gitignore）
-│   └── screenshots/       # 截图（gitignore）
+│       ├── Agent_Career_Deepseek.py
+│       ├── career_input_template.json
+│       └── requirements.txt
+├── 03-Home-Debt/                 # 家债管理系统
+│   ├── index.html                # 构建产物（Pages 访问入口）
+│   ├── assets/                   # 构建产物（JS/CSS）
+│   └── source/                   # 完整 Vue 3 源码
+├── 04-Leet-Code/                 # LeetCode 题解归档（36 题，TS/C++）
+├── 05-WeChat-Auto/               # 微信单删检测 / 按名单清理
+│   ├── main.py                   # 入口：smoke / scan / purge / clear
+│   ├── detector.py               # 转账探测单删逻辑
+│   ├── device.py                 # 设备/控件操作封装
+│   └── requirements.txt
 ├── requirements.txt
 └── README.md
 ```
@@ -158,10 +196,9 @@ AI-Kit/
 
 ## 注意事项
 
-- `COZE_API_TOKEN` 请通过环境变量传入，**切勿将 Token 硬编码到代码中**
+- `COZE_API_TOKEN` 等密钥请通过环境变量传入，**切勿硬编码到代码中**
 - 财经快讯脚本仅供个人学习与研究使用，请遵守相关平台的服务条款
-
----
+- 01-7x24h 运行日志写入 `%LOCALAPPDATA%\AI-Kit\XinlangNews\logs\app.log`（滚动 1MB × 3），排查问题时可查看
 
 ## License
 

@@ -1,7 +1,9 @@
 requests>=2.31.0
 cozepy>=0.1.0
 
-# Encapsulation 版本额外依赖（桌面 GUI）
+# 01-7x24h 桌面 GUI 额外依赖
 PyQt6>=6.5.0
-Pillow>=10.0.0
 keyboard>=0.13.5
+
+# 注：01-7x24h 早期用 Pillow 绘制托盘图标，现已改为 QPainter 矢量绘制，
+# Pillow 不再是运行期依赖。

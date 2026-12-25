@@ -30,3 +30,6 @@ Thumbs.db
 
 # 02-Job-Tool/C-Agent — 本地 API 密钥
 02-Job-Tool/C-Agent/.env
+
+# 01-7x24h — 本地验证截图（可由脚本重新生成）
+01-7x24h/_preview/
