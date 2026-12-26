@@ -1,6 +1,6 @@
 """主窗口。
 
-结构（自上而下）：标题栏 → 搜索条（可折叠）→ 虚拟新闻列表 → 状态栏。
+结构（自上而下）：标题栏 → 搜索条（可折叠）→ 虚拟新闻列表 → 「加载更早」条 → 状态栏。
 
 相比旧实现的关键变化：
 
@@ -31,10 +31,11 @@ from PyQt6.QtWidgets import (QApplication, QDialog, QHBoxLayout, QLabel,
 
 from .. import icons, models, theme
 from ..config import APP_NAME, ORG_NAME, AppConfig
+from ..net import DEFAULT_PAGE_SIZE
 from ..widgets.buttons import IconButton, TextButton
 from ..widgets.titlebar import StatusBar, TitleBar
 from ..widgets.virtual_list import VirtualNewsList
-from ..workers import NewsFetcherThread, PriceFetcherThread
+from ..workers import OlderNewsLoaderThread, NewsFetcherThread, PriceFetcherThread
 from .mini_window import MiniNewsWindow
 from .settings_dialog import SettingsDialog
 
@@ -80,6 +81,12 @@ class MainWindow(QMainWindow):
         self.all_news_history: list[dict] = []
         self.focus_only = bool(self.config.focus_only)
         self._unread_ids: set[str] = set()
+        # 「加载更早」分页状态：实时轮询拉第 1 页（50 条），更早从第 2 页开始拉
+        self.older_page = 2
+        self._has_more_older = True
+        self._loading_older = False
+        self._older_thread: OlderNewsLoaderThread | None = None
+        self._data_gen = 0  # 清空新闻时递增，丢弃清空前的迟到分页结果
         self._pending_manual_fetch = False
         self._last_error: str | None = None
         self._has_fetched_once = False
@@ -111,6 +118,7 @@ class MainWindow(QMainWindow):
         self.mini_window.clear_news_requested.connect(self._on_mini_clear_request)
         self.mini_window.fetch_now_requested.connect(self.fetch_news_now)
         self.mini_window.focus_only_changed.connect(self._on_mini_focus_only_changed)
+        self.mini_window.older_news_loaded.connect(self._on_mini_older_news)
 
         self.fetcher_thread = NewsFetcherThread(fetch_interval=self.fetcher_interval)
         self.fetcher_thread.news_updated.connect(self.add_news)
@@ -200,13 +208,50 @@ class MainWindow(QMainWindow):
         self.news_list.countChanged.connect(lambda _: self._refresh_counts())
         self.news_list.atTopChanged.connect(self._on_at_top_changed)
         self.news_list.cardActivated.connect(self._on_card_activated)
+        # 仅刷新「加载更早」按钮的可用态，绝不因滚动触发任何网络请求
+        bar = self.news_list.verticalScrollBar()
+        bar.valueChanged.connect(lambda _: self._sync_older_button())
+        bar.rangeChanged.connect(lambda *_: self._sync_older_button())
         main_layout.addWidget(self.news_list, 1)
 
         # 状态栏
         self.status_bar = StatusBar()
         main_layout.addWidget(self.status_bar)
 
+        # 加载更早条：悬浮覆盖在状态栏上方，不占列表布局高度
+        # （出现/消失不会改变虚拟列表视口与滚动条范围，滚动不会跳）。
+        self.older_bar = QWidget(root)
+        self.older_bar.setObjectName("OlderBar")
+        older_layout = QHBoxLayout(self.older_bar)
+        older_layout.setContentsMargins(8, 3, 8, 3)
+        older_layout.setSpacing(0)
+        self.btn_load_older = TextButton(
+            "加载更早快讯",
+            "点击拉取下一页更早快讯（50 条/页）；仅在点击时加载，滚动到底不会自动请求",
+        )
+        self.btn_load_older.setObjectName("LoadOlderButton")
+        self.btn_load_older.clicked.connect(self.load_older_news)
+        older_layout.addWidget(self.btn_load_older, 1)
+        self._position_older_bar()
+        self._sync_older_button()
+
         self._show_empty_hint()
+
+    def _position_older_bar(self) -> None:
+        """把「加载更早」条贴着状态栏上沿悬浮，不参与主布局。"""
+        bar = getattr(self, "older_bar", None)
+        status = getattr(self, "status_bar", None)
+        root = self.centralWidget()
+        if bar is None or status is None or root is None:
+            return
+        h = 30
+        bar.setGeometry(1, max(0, root.height() - status.height() - h),
+                        max(1, root.width() - 2), h)
+        bar.raise_()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._position_older_bar()
 
     def setup_shortcuts(self) -> None:
         self.search_shortcut = QShortcut(QKeySequence("Ctrl+F"), self)
@@ -421,6 +466,11 @@ class MainWindow(QMainWindow):
                     thread.stop()
                 except Exception:
                     log.warning("停止 %s 失败", attr, exc_info=True)
+        if self._older_thread is not None and self._older_thread.isRunning():
+            self._older_thread.wait(1500)
+        if (self.mini_window._older_thread is not None
+                and self.mini_window._older_thread.isRunning()):
+            self.mini_window._older_thread.wait(1500)
         QApplication.quit()
 
     # ── 迷你模式 ────────────────────────────────────────────────── #
@@ -428,6 +478,12 @@ class MainWindow(QMainWindow):
         if self.mini_mode_active:
             return
         self.mini_mode_active = True
+        # 主窗口此前已加载的更早历史同步给迷你窗（保留迷你窗当前浏览锚点）
+        self.mini_window.merge_history_items(self.all_news_history)
+        self.mini_window.older_page = max(self.mini_window.older_page, self.older_page)
+        if not self._has_more_older:
+            self.mini_window._has_more_older = False
+        self.mini_window._update_nav_buttons()
         self.hide()
         self.mini_window.show()
 
@@ -611,6 +667,159 @@ class MainWindow(QMainWindow):
         if self.search_widget.isVisible() and self.search_input.text():
             self.perform_search(self.search_input.text(), keep_position=True)
 
+    # ── 加载更早快讯（分页，仅手动点击触发）──────────────────────── #
+    def _at_list_bottom(self) -> bool:
+        """列表是否已滚到最后一屏（内容未超出视口时视为已在最后）。"""
+        bar = self.news_list.verticalScrollBar()
+        maximum = bar.maximum()
+        return maximum <= 0 or bar.value() >= maximum - 12
+
+    def _sync_older_button(self) -> None:
+        """整个「加载更早」条只在滚到列表最后时才呈现。"""
+        bar_widget = getattr(self, "older_bar", None)
+        btn = getattr(self, "btn_load_older", None)
+        if bar_widget is None or btn is None:
+            return
+        at_bottom = self._at_list_bottom()
+        bar_widget.setVisible(at_bottom)
+        if not at_bottom:
+            return
+        if self._loading_older:
+            btn.setEnabled(False)
+            btn.setText("正在加载更早快讯…")
+        elif not self._has_more_older:
+            btn.setEnabled(False)
+            btn.setText("已到最早快讯")
+        else:
+            btn.setEnabled(True)
+            btn.setText("加载更早快讯")
+            btn.setToolTip(
+                f"已到最后，点击拉取第 {self.older_page} 页更早快讯"
+                f"（{DEFAULT_PAGE_SIZE} 条/页）；滚动不会自动请求"
+            )
+
+    def load_older_news(self) -> bool:
+        """用户点击后在后台拉取下一页更早快讯，合并到主窗口列表尾部。
+
+        Returns:
+            请求已下发返回 True；正在加载或已无更早数据返回 False。
+        """
+        if self._loading_older or not self._has_more_older:
+            return False
+
+        self._loading_older = True
+        self._sync_older_button()
+        gen = self._data_gen
+        page = self.older_page
+        self._set_state("loading", "正在加载更早快讯…")
+
+        thread = OlderNewsLoaderThread(page=page, page_size=DEFAULT_PAGE_SIZE)
+        self._older_thread = thread
+        thread.loaded.connect(
+            lambda p, items, info: self._on_older_loaded(p, items, info, gen)
+        )
+        thread.failed.connect(
+            lambda p, reason: self._on_older_failed(p, reason, gen)
+        )
+        thread.finished.connect(self._on_older_thread_finished)
+        thread.start()
+        return True
+
+    def _on_older_thread_finished(self) -> None:
+        thread = self._older_thread
+        self._older_thread = None
+        if thread is not None:
+            thread.deleteLater()
+
+    def _on_older_loaded(self, page: int, items: list[dict], page_info: dict,
+                         gen: int | None = None) -> None:
+        self._loading_older = False
+        if gen is not None and gen != self._data_gen:
+            self._sync_older_button()
+            return  # 加载期间用户已清空新闻，丢弃迟到结果
+
+        total_page = 0
+        try:
+            total_page = int((page_info or {}).get("totalPage", 0) or 0)
+        except (TypeError, ValueError):
+            total_page = 0
+        if (total_page > 0 and page >= total_page) or not items:
+            self._has_more_older = False
+        self.older_page = max(self.older_page, page + 1)
+
+        existing_ids = {n.get("id") for n in self.all_news_history}
+        fresh_older: list[dict] = []
+        for raw in items or []:
+            try:
+                news = models.normalize_news(raw)
+            except Exception:
+                continue
+            if news is None or news.get("id") in existing_ids:
+                continue
+            existing_ids.add(news.get("id"))
+            fresh_older.append(news)
+
+        if fresh_older:
+            self.all_news_history.extend(fresh_older)
+            # 按时间倒序（新→旧），保证 older 历史确实排在已有列表后面
+            self.all_news_history.sort(key=lambda n: n.get("time", ""), reverse=True)
+            if len(self.all_news_history) > self.max_cards:
+                self.all_news_history = self.all_news_history[:self.max_cards]
+
+        # 只追加到主列表尾部，不标未读、不动 latest_news、不打乱滚动位置
+        visible_older = [
+            n for n in fresh_older
+            if (not self.focus_only) or bool(n.get("is_focus"))
+        ]
+        appended = self.news_list.append_items(visible_older)
+        self._refresh_counts()
+        if self.search_widget.isVisible() and self.search_input.text():
+            self.perform_search(self.search_input.text(), keep_position=True)
+
+        self._sync_older_button()
+        # 同步给迷你窗（若迷你窗已在看更后面页，只向前推进不回退页码）
+        if hasattr(self, "mini_window"):
+            self.mini_window.older_page = max(self.mini_window.older_page, self.older_page)
+            if not self._has_more_older:
+                self.mini_window._has_more_older = False
+            self.mini_window.merge_history_items(fresh_older)
+            self.mini_window._update_nav_buttons()
+
+        if not fresh_older and not appended and not self._has_more_older:
+            self._set_state("ok", "已加载到最早快讯")
+        elif not self._has_more_older:
+            self._set_state("ok", f"已加载更早 {len(appended)} 条 · 已到最早")
+        else:
+            self._set_state("ok", f"已加载更早 {len(appended)} 条")
+
+    def _on_older_failed(self, page: int, reason: str, gen: int | None = None) -> None:
+        self._loading_older = False
+        self._sync_older_button()
+        if gen is not None and gen != self._data_gen:
+            return
+        self._set_state("error", f"加载更早失败：{reason}")
+
+    def _on_mini_older_news(self, items: list) -> None:
+        """迷你窗手动加载到更早快讯后，同步合并进主窗口历史与列表尾部。"""
+        if not items:
+            return
+        existing_ids = {n.get("id") for n in self.all_news_history}
+        fresh: list[dict] = []
+        for news in items:
+            if news and news.get("id") not in existing_ids:
+                existing_ids.add(news.get("id"))
+                fresh.append(news)
+        if not fresh:
+            return
+        self.all_news_history.extend(fresh)
+        self.all_news_history.sort(key=lambda n: n.get("time", ""), reverse=True)
+        if len(self.all_news_history) > self.max_cards:
+            self.all_news_history = self.all_news_history[:self.max_cards]
+        visible = [n for n in fresh
+                   if (not self.focus_only) or bool(n.get("is_focus"))]
+        self.news_list.append_items(visible)
+        self._refresh_counts()
+
     # ── 焦点筛选 ────────────────────────────────────────────────── #
     def _on_card_activated(self, _index: int) -> None:
         """虚拟列表标记某条已读时，同步清掉主窗口维护的未读 ID。"""
@@ -674,6 +883,10 @@ class MainWindow(QMainWindow):
 
         self.all_news_history = []
         self._unread_ids.clear()
+        self.older_page = 2
+        self._has_more_older = True
+        self._data_gen += 1
+        self._sync_older_button()
         self.news_list.clear()
         self._reset_search_state()
         self.latest_news = None
@@ -887,6 +1100,11 @@ class MainWindow(QMainWindow):
 
         act_fetch = menu.addAction("立即抓取一次")
         act_fetch.triggered.connect(self.fetch_news_now)
+
+        act_older = menu.addAction("加载更早快讯")
+        act_older.setEnabled(self._has_more_older and not self._loading_older
+                             and self._at_list_bottom())
+        act_older.triggered.connect(self.load_older_news)
 
         act_focus = menu.addAction(
             "显示全部快讯" if self.focus_only else "仅显示焦点快讯"

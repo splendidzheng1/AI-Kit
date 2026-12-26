@@ -22,7 +22,7 @@ from collections import deque
 from PyQt6.QtCore import QThread, pyqtSignal
 
 from .models import FeedParseError
-from .net import NetworkError, NewsClient, PriceClient
+from .net import DEFAULT_PAGE_SIZE, NetworkError, NewsClient, PriceClient
 
 log = logging.getLogger(__name__)
 
@@ -103,7 +103,7 @@ class NewsFetcherThread(QThread):
             self._last_fetch_start = time.time()
             new_count = 0
             try:
-                news_list = self._client.fetch()
+                news_list = self._client.fetch(page=1, page_size=DEFAULT_PAGE_SIZE)
                 self._consecutive_failures = 0
                 if news_list:
                     new_items = self._filter_new(news_list)
@@ -204,6 +204,41 @@ class NewsFetcherThread(QThread):
             self.wait(1000)
         if self._owns_client:
             self._client.close()
+
+
+class OlderNewsLoaderThread(QThread):
+    """单次拉取更早一页快讯（用于主列表触底 / 右键「加载更早」）。
+
+    独立于实时抓取线程运行，避免阻塞界面或打断定时轮询节奏；自建
+    ``NewsClient`` 实例（``requests.Session`` 不跨线程并发共享）。
+    """
+
+    loaded = pyqtSignal(int, list, dict)   # page, items, page_info
+    failed = pyqtSignal(int, str)          # page, reason
+
+    def __init__(self, page: int, page_size: int = DEFAULT_PAGE_SIZE,
+                 client: NewsClient | None = None):
+        super().__init__()
+        self.page = max(1, int(page))
+        self.page_size = page_size
+        self._client = client
+        self._owns_client = client is None
+
+    def run(self) -> None:
+        client = self._client or NewsClient()
+        try:
+            items, page_info = client.fetch_page(
+                page=self.page, page_size=self.page_size
+            )
+            self.loaded.emit(self.page, items, page_info or {})
+        except (NetworkError, FeedParseError) as exc:
+            self.failed.emit(self.page, str(exc))
+        except Exception as exc:
+            log.exception("加载更早快讯出现未预期异常")
+            self.failed.emit(self.page, f"内部错误: {exc}")
+        finally:
+            if self._owns_client:
+                client.close()
 
 
 class PriceFetcherThread(QThread):

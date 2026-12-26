@@ -27,13 +27,16 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from .models import FeedParseError, parse_feed, parse_hq
+from .models import FeedParseError, parse_feed_page, parse_hq
 
 log = logging.getLogger(__name__)
 
 NEWS_API = "http://zhibo.sina.com.cn/api/zhibo/feed"
 HQ_API = "http://hq.sinajs.cn/list="
 ZHIBO_ID = "152"
+# 默认单页抓取条数。上游白天平均约 1.3~1.5 条/分钟，默认 10 分钟间隔下若只拉
+# 20 条，开盘等密集时段一旦单轮超过 20 条就会漏快讯；提到 50 条后足够覆盖。
+DEFAULT_PAGE_SIZE = 50
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -168,8 +171,8 @@ class NewsClient:
         self._session = session or _build_session()
         self._transport = ResilientSession(self._session, allow_fallback=session is None)
 
-    def fetch(self, page: int = 1, page_size: int = 20) -> list[dict]:
-        """抓取一页快讯。
+    def fetch(self, page: int = 1, page_size: int = DEFAULT_PAGE_SIZE) -> list[dict]:
+        """抓取一页快讯（默认每页 50 条，避免密集时段漏新闻）。
 
         Returns:
             解析后的新闻列表，可能为空（上游本轮确实没有新内容）。
@@ -178,6 +181,11 @@ class NewsClient:
             NetworkError: 网络失败。
             FeedParseError: 返回结构非预期。
         """
+        return self.fetch_page(page, page_size)[0]
+
+    def fetch_page(self, page: int = 1,
+                   page_size: int = DEFAULT_PAGE_SIZE) -> tuple[list[dict], dict]:
+        """抓取一页快讯并同时返回 ``page_info`` 分页信息（供「加载更早」用）。"""
         url = f"{NEWS_API}?page={page}&page_size={page_size}&zhibo_id={ZHIBO_ID}"
         try:
             response = self._transport.get(url, TIMEOUT)
@@ -192,7 +200,7 @@ class NewsClient:
         except ValueError as exc:
             raise FeedParseError(f"快讯响应不是合法 JSON: {exc}") from exc
 
-        return parse_feed(payload)
+        return parse_feed_page(payload)
 
     def close(self) -> None:
         self._transport.close()

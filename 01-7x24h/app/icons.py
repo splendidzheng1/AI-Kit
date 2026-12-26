@@ -85,6 +85,15 @@ def _draw_close(p: QPainter, s: float) -> None:
     p.drawLine(QPointF(s * 0.76, s * 0.24), QPointF(s * 0.24, s * 0.76))
 
 
+def _draw_expand(p: QPainter, s: float) -> None:
+    """放大 / 恢复：小窗方框 + 向右上外扩箭头。"""
+    p.drawRoundedRect(QRectF(s * 0.14, s * 0.28, s * 0.56, s * 0.56),
+                      s * 0.08, s * 0.08)
+    p.drawLine(QPointF(s * 0.52, s * 0.12), QPointF(s * 0.88, s * 0.12))
+    p.drawLine(QPointF(s * 0.88, s * 0.12), QPointF(s * 0.88, s * 0.48))
+    p.drawLine(QPointF(s * 0.44, s * 0.56), QPointF(s * 0.86, s * 0.14))
+
+
 def _draw_chevron_up(p: QPainter, s: float) -> None:
     p.drawLine(QPointF(s * 0.24, s * 0.62), QPointF(s * 0.50, s * 0.34))
     p.drawLine(QPointF(s * 0.50, s * 0.34), QPointF(s * 0.76, s * 0.62))
@@ -129,6 +138,7 @@ _PAINTERS = {
     "mini": _draw_mini,
     "settings": _draw_settings,
     "close": _draw_close,
+    "expand": _draw_expand,
     "up": _draw_chevron_up,
     "down": _draw_chevron_down,
     "latest": _draw_latest,

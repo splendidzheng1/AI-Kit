@@ -165,6 +165,35 @@ class VirtualNewsList(QAbstractScrollArea):
         self._sync_empty_state()
         return fresh
 
+    def append_items(self, items: list[dict]) -> list[dict]:
+        """把更早的快讯追加到列表尾部（用于「加载更早」）。
+
+        与 ``insert_at_top`` 相反：不动滚动位置、不标未读、不改变当前阅读项。
+        返回实际追加的条目列表。
+        """
+        if not items:
+            return []
+        existing = {it.get("id") for it in self._items}
+        fresh: list[dict] = []
+        for it in items:
+            item_id = it.get("id")
+            if item_id in existing:
+                continue
+            existing.add(item_id)
+            fresh.append(it)
+        if not fresh:
+            return []
+
+        card_w = self._card_width()
+        new_heights = [self._estimate(it, card_w) for it in fresh]
+        self._items.extend(fresh)
+        self._heights.extend(new_heights)
+        self._offsets_dirty = True
+        self._render()
+        self.countChanged.emit(len(self._items))
+        self._sync_empty_state()
+        return fresh
+
     def clear(self) -> None:
         self._discard_all_cards()
         self._items = []

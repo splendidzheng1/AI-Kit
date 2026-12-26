@@ -42,15 +42,17 @@ from PyQt6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QKeySequence,
                          QPalette, QShortcut)
 from PyQt6.QtWidgets import (QAbstractButton, QApplication, QFrame,
                              QGraphicsOpacityEffect, QHBoxLayout, QLabel, QMenu,
-                             QScrollBar, QStackedWidget, QTextEdit, QVBoxLayout,
-                             QWidget)
+                             QScrollBar, QStackedWidget, QTextEdit, QToolTip,
+                             QVBoxLayout, QWidget)
 
 from ..config import AppConfig
-from ..models import INST_BY_CODE
+from ..models import INST_BY_CODE, normalize_news
+from ..net import DEFAULT_PAGE_SIZE
 from ..widgets.buttons import IconButton, TextButton
 from ..widgets.common import make_tag_badges, set_prop
 from ..widgets.price_card import PriceCard
 from ..widgets.scroll import HorizontalWheelScrollArea
+from ..workers import OlderNewsLoaderThread
 
 log = logging.getLogger(__name__)
 
@@ -83,6 +85,8 @@ PRICE_CONTENT_H = 128
 BAR_H = 26
 # 迷你窗里按钮栏的按钮尺寸（比主窗口小一档，降低存在感）。
 MINI_ICON_SIZE = 20
+# 顶部一行右侧「放大 / 关闭」图标尺寸（更小，不压住时间行）。
+TOP_ICON_SIZE = 18
 # 窗口外框 1px×2 + 内容区上下内边距 5px×2，再留 4px 余量防止末行贴边被裁。
 CHROME_PAD = 16
 # 时间行与正文之间的间距。
@@ -322,6 +326,8 @@ class MiniNewsWindow(QWidget):
     fetch_now_requested = pyqtSignal()
     # 用户在迷你窗切换「仅焦点 / 全部」时通知主窗口同步（参数为新的 focus_only）
     focus_only_changed = pyqtSignal(bool)
+    # 迷你窗手动加载到新的更早快讯后发出（参数为本批新增规范化列表），供主窗口同步
+    older_news_loaded = pyqtSignal(list)
 
     def __init__(self, parent=None, default_opacity: float = MINI_MODE_DEFAULT_OPACITY,
                  config: AppConfig | None = None):
@@ -344,6 +350,12 @@ class MiniNewsWindow(QWidget):
         # 焦点筛选：all_news_history 存全量，news_history 存当前过滤视图（新→旧）
         self.focus_only = bool(cfg.focus_only)
         self.all_news_history: list[dict] = []
+        # 「加载更早」分页状态：仅明确单次点击 / 右键菜单触发，长按连翻绝不联网
+        self.older_page = 2
+        self._has_more_older = True
+        self._loading_older = False
+        self._older_thread: OlderNewsLoaderThread | None = None
+        self._older_gen = 0  # 清空新闻时递增，丢弃迟到的分页回调
 
         # 长按连翻：两个定时器——单击只翻一条，按住超过 _initial_delay 才
         # 开始按 _repeat_interval 连翻。没有初始延迟的话，轻点一下也会
@@ -485,6 +497,24 @@ class MiniNewsWindow(QWidget):
 
         main_layout.addWidget(self.stacked, 1)
 
+        # ── 顶部一行右侧：放大（返回正常模式）/ 关闭图标 ──
+        # 用 root 上的悬浮子控件实现，不随卡片翻页重建，也不改变窗口高度。
+        self.top_bar = QWidget(self.root)
+        self.top_bar.setObjectName("MiniTopBar")
+        top_layout = QHBoxLayout(self.top_bar)
+        top_layout.setContentsMargins(0, 0, 0, 0)
+        top_layout.setSpacing(1)
+        self.btn_expand = IconButton("expand", "放大并回到正常模式",
+                                     size=TOP_ICON_SIZE, icon_size=13)
+        self.btn_expand.setProperty("label", "放大")
+        self.btn_expand.clicked.connect(self.return_to_normal_mode.emit)
+        top_layout.addWidget(self.btn_expand)
+        self.btn_close = IconButton("close", "关闭悬浮窗（点击托盘图标可重新唤出）",
+                                    size=TOP_ICON_SIZE, icon_size=13)
+        self.btn_close.setProperty("label", "关闭")
+        self.btn_close.clicked.connect(self.close_mini)
+        top_layout.addWidget(self.btn_close)
+
         # ── 底部按钮栏（悬停才浮出，但**始终占位**）──
         self.btn_bar = QWidget()
         self.btn_bar.setObjectName("MiniBar")
@@ -520,6 +550,11 @@ class MiniNewsWindow(QWidget):
         self.btn_latest.clicked.connect(self.show_latest)
         btn_layout.addWidget(self.btn_latest)
 
+        self.btn_load_older = TextButton("更早", "加载更早快讯（仅到最后一条时出现，点击直接加载）")
+        self.btn_load_older.setProperty("label", "更早")
+        self.btn_load_older.clicked.connect(self._request_load_older)
+        btn_layout.addWidget(self.btn_load_older)
+
         self.btn_focus = TextButton("仅焦点", "只显示焦点快讯 (Ctrl+Shift+F)",
                                     checkable=True)
         self.btn_focus.setObjectName("FocusToggleButton")
@@ -542,14 +577,10 @@ class MiniNewsWindow(QWidget):
         self.btn_watch.clicked.connect(self.toggle_view)
         btn_layout.addWidget(self.btn_watch)
 
-        self.btn_return = TextButton("正常模式", "返回主窗口")
-        self.btn_return.setProperty("label", "正常模式")
-        self.btn_return.clicked.connect(self.return_to_normal_mode.emit)
-        btn_layout.addWidget(self.btn_return)
-
         main_layout.addWidget(self.btn_bar)
         self._update_nav_buttons()
         self._sync_bar_contents()
+        self._position_top_bar()
 
     # ── 尺寸与可见性 ────────────────────────────────────────────── #
     def _bar_visible(self) -> bool:
@@ -569,11 +600,25 @@ class MiniNewsWindow(QWidget):
         self.btn_up.setVisible(show and in_news)
         self.btn_down.setVisible(show and in_news)
         self.btn_latest.setVisible(show and in_news)
+        # 「更早」只在翻到最旧一条、且上游还有更早分页时才出现
+        at_last = bool(self.news_history) and self.current_index >= len(self.news_history) - 1
+        self.btn_load_older.setVisible(show and in_news and at_last
+                                       and self._has_more_older)
         self.btn_focus.setVisible(show and in_news)
         self.btn_fetch.setVisible(show)
         self.btn_clear.setVisible(show)
         self.btn_watch.setVisible(show)
-        self.btn_return.setVisible(show)
+        self.top_bar.setVisible(show)
+
+    def _position_top_bar(self) -> None:
+        """把「放大 / 关闭」固定在内容区右上角，与时间行同高。"""
+        bar = getattr(self, "top_bar", None)
+        if bar is None or self.root is None:
+            return
+        w = bar.sizeHint().width()
+        h = bar.sizeHint().height()
+        bar.setGeometry(max(0, self.root.width() - 6 - w), 4, w, h)
+        bar.raise_()
 
     def _content_height(self) -> int:
         """当前视图的固定高度。
@@ -601,6 +646,7 @@ class MiniNewsWindow(QWidget):
         self.root.layout().activate()
         if not corner.isNull():
             self.move(corner.x() - MINI_WIDTH + 1, corner.y() - height + 1)
+        self._position_top_bar()
         self._sync_bar_contents()
 
     def _idle_opacity(self) -> float:
@@ -1003,6 +1049,13 @@ class MiniNewsWindow(QWidget):
         action_fetch = menu.addAction("立即抓取一次")
         action_fetch.triggered.connect(self._request_fetch_now)
 
+        action_older = menu.addAction("加载更早快讯")
+        at_last = bool(self.news_history) and self.current_index >= len(self.news_history) - 1
+        action_older.setEnabled(at_last and self._has_more_older
+                                and not self._loading_older and self.current_view == 0)
+        action_older.setToolTip("仅到最后一条时可点，点击直接加载")
+        action_older.triggered.connect(self._request_load_older)
+
         count = len(self.news_history)
         action_clear = menu.addAction(f"清空新闻 ({count})" if count else "清空新闻")
         action_clear.setEnabled(count > 0)
@@ -1031,6 +1084,163 @@ class MiniNewsWindow(QWidget):
 
     def _request_clear_news(self) -> None:
         self.clear_news_requested.emit()
+
+    def close_mini(self) -> None:
+        """关闭（隐藏）迷你悬浮窗；主窗口或托盘不受影响。"""
+        self._stop_auto()
+        self.hide()
+
+    def _request_load_older(self) -> None:
+        """点击「更早」直接加载，不弹确认；仅在当前已到最后一条时可用。"""
+        total = len(self.news_history)
+        if (self.current_view != 0 or total <= 0
+                or self.current_index < total - 1
+                or self._loading_older or not self._has_more_older):
+            return
+        self.load_older_news()
+
+    # ── 手动加载更早（分页）────────────────────────────────────── #
+    def load_older_news(self) -> bool:
+        """后台拉取下一页更早快讯（每页 50 条），仅在用户明确点击时调用。
+
+        Returns:
+            请求已下发返回 True；正在加载、已到最早分页或无本地历史返回 False。
+        """
+        if self._loading_older or not self._has_more_older:
+            return False
+        self._stop_auto()
+        self._loading_older = True
+        gen = self._older_gen
+        page = self.older_page
+        self._update_nav_buttons()
+
+        thread = OlderNewsLoaderThread(page=page, page_size=DEFAULT_PAGE_SIZE)
+        self._older_thread = thread
+        thread.loaded.connect(
+            lambda p, items, info: self._on_older_loaded(p, items, info, gen)
+        )
+        thread.failed.connect(
+            lambda p, reason: self._on_older_failed(p, reason, gen)
+        )
+        thread.finished.connect(self._on_older_thread_finished)
+        thread.start()
+        return True
+
+    def _on_older_thread_finished(self) -> None:
+        thread = self._older_thread
+        self._older_thread = None
+        if thread is not None:
+            thread.deleteLater()
+
+    def _on_older_loaded(self, page: int, items: list, page_info: dict,
+                         gen: int | None = None) -> None:
+        self._loading_older = False
+        if gen is not None and gen != self._older_gen:
+            self._update_nav_buttons()
+            return  # 加载期间已清空新闻，丢弃迟到结果
+
+        total_page = 0
+        try:
+            total_page = int((page_info or {}).get("totalPage", 0) or 0)
+        except (TypeError, ValueError):
+            total_page = 0
+        if (total_page > 0 and page >= total_page) or not items:
+            self._has_more_older = False
+        self.older_page = max(self.older_page, page + 1)
+
+        existing_ids = {n.get("id") for n in self.all_news_history}
+        fresh_older: list[dict] = []
+        for raw in items or []:
+            try:
+                news = normalize_news(raw)
+            except Exception:
+                continue
+            if not news or news.get("id") in existing_ids:
+                continue
+            existing_ids.add(news.get("id"))
+            fresh_older.append(news)
+
+        anchor_id = (self.news_history[self.current_index].get("id")
+                     if 0 <= self.current_index < len(self.news_history) else None)
+        if fresh_older:
+            self.all_news_history.extend(fresh_older)
+            self.all_news_history.sort(key=lambda n: n.get("time", ""), reverse=True)
+            if len(self.all_news_history) > MAX_HISTORY:
+                self.all_news_history = self.all_news_history[:MAX_HISTORY]
+            self._rebuild_history()
+
+        # 跳到本次新加载出的第一条更早点讯；本页全被焦点过滤或全重复则保持原位
+        fresh_ids = {n.get("id") for n in fresh_older}
+        if fresh_ids and self.news_history:
+            anchor_pos = -1
+            if anchor_id is not None:
+                anchor_pos = next(
+                    (i for i, n in enumerate(self.news_history)
+                     if n.get("id") == anchor_id), -1
+                )
+            start = anchor_pos + 1 if anchor_pos >= 0 else 0
+            target = next(
+                (i for i in range(start, len(self.news_history))
+                 if self.news_history[i].get("id") in fresh_ids), None
+            )
+            if target is not None:
+                self.current_index = target
+                self._display_at_index()
+            elif anchor_pos >= 0:
+                self.current_index = anchor_pos
+                self._display_at_index()
+            else:
+                self._update_nav_buttons()
+        else:
+            self._update_nav_buttons()
+
+        if fresh_older:
+            self.older_news_loaded.emit(fresh_older)
+
+    def _on_older_failed(self, page: int, reason: str,
+                         gen: int | None = None) -> None:
+        self._loading_older = False
+        self._update_nav_buttons()
+        if gen is not None and gen != self._older_gen:
+            return
+        log.warning("迷你窗加载更早快讯失败（第 %s 页）：%s", page, reason)
+        QToolTip.showText(QCursor.pos(), f"加载更早失败：{reason}", self)
+
+    def merge_history_items(self, items: list) -> None:
+        """合并外部已有的更早历史（如主窗口已加载的分页），保持当前浏览锚点不跳。"""
+        candidates = [n for n in (items or []) if isinstance(n, dict) and n.get("id")]
+        if not candidates:
+            return
+        existing_ids = {n.get("id") for n in self.all_news_history}
+        to_add: list[dict] = []
+        for n in candidates:
+            nid = n.get("id")
+            if nid not in existing_ids:
+                existing_ids.add(nid)
+                to_add.append(n)
+        if not to_add:
+            return
+        old_visible_ids = [n.get("id") for n in self.news_history]
+        anchor_id = (self.news_history[self.current_index].get("id")
+                     if 0 <= self.current_index < len(self.news_history) else None)
+        self.all_news_history.extend(to_add)
+        self.all_news_history.sort(key=lambda n: n.get("time", ""), reverse=True)
+        if len(self.all_news_history) > MAX_HISTORY:
+            self.all_news_history = self.all_news_history[:MAX_HISTORY]
+        self._rebuild_history()
+        if [n.get("id") for n in self.news_history] == old_visible_ids:
+            self._update_nav_buttons()
+            return
+        if anchor_id is not None:
+            for i, n in enumerate(self.news_history):
+                if n.get("id") == anchor_id:
+                    self.current_index = i
+                    break
+            else:
+                self.current_index = 0
+        else:
+            self.current_index = 0
+        self._display_at_index()
 
     # ── 焦点筛选 ────────────────────────────────────────────────── #
     def _sync_focus_button(self) -> None:
@@ -1085,9 +1295,14 @@ class MiniNewsWindow(QWidget):
 
     # ── 快讯数据 ────────────────────────────────────────────────── #
     def clear_news_history(self) -> None:
+        self._stop_auto()
         self.all_news_history = []
         self.news_history = []
         self.current_index = 0
+        self.older_page = 2
+        self._has_more_older = True
+        self._loading_older = False
+        self._older_gen += 1
         self._clear_card_area()
         self._show_empty_placeholder()
         self._relayout()
@@ -1284,12 +1499,27 @@ class MiniNewsWindow(QWidget):
 
     def _update_nav_buttons(self) -> None:
         total = len(self.news_history)
-        has_older = self.current_index < total - 1
+        has_local_older = self.current_index < total - 1
         has_newer = self.current_index > 0
-        self.btn_up.setEnabled(has_older)
+        at_last = total > 0 and not has_local_older
+        # ▲ 只做本地翻页；「更早」按钮只在翻到最后一条、且上游还有分页时可点。
+        self.btn_up.setEnabled(has_local_older)
         self.btn_down.setEnabled(has_newer)
         self.btn_latest.setEnabled(has_newer)
-        self.btn_clear.setEnabled(total > 0)
+        self.btn_clear.setEnabled(total > 0 and not self._loading_older)
+        can_load_older = (at_last and self._has_more_older
+                          and not self._loading_older and self.current_view == 0)
+        self.btn_load_older.setEnabled(can_load_older)
+        if not self._has_more_older:
+            self.btn_load_older.setToolTip("已到最早分页")
+        elif at_last and not self._loading_older:
+            self.btn_load_older.setToolTip("已到最后一条，点击直接加载更早快讯")
+        else:
+            self.btn_load_older.setToolTip("需翻到最后一条才能加载更早")
+
+        if self._loading_older:
+            self.lbl_position.setText("加载中")
+            return
 
         if total:
             # 按时间正序编号：最早=1，越新数字越大，最新显示 N/N（如 39/39）
@@ -1297,6 +1527,7 @@ class MiniNewsWindow(QWidget):
             self.lbl_position.setText(f"{pos_no}/{total}")
         else:
             self.lbl_position.setText("0/0")
+        self._sync_bar_contents()
 
     # ── 实盘视图 ────────────────────────────────────────────────── #
     def toggle_view(self) -> None:

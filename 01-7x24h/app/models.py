@@ -163,6 +163,11 @@ def parse_feed(payload) -> list[dict]:
     Raises:
         FeedParseError: 顶层结构不是预期的 dict / 缺少 feed 列表。
     """
+    return parse_feed_page(payload)[0]
+
+
+def parse_feed_page(payload) -> tuple[list[dict], dict]:
+    """解析新闻列表及其 ``page_info`` 分页元信息（``totalPage`` / ``totalNum`` 等）。"""
     if not isinstance(payload, dict):
         raise FeedParseError(f"顶层不是对象: {type(payload).__name__}")
 
@@ -178,10 +183,13 @@ def parse_feed(payload) -> list[dict]:
     if not isinstance(feed, dict):
         raise FeedParseError("缺少 result.data.feed 对象")
 
+    raw_page_info = feed.get("page_info")
+    page_info = dict(raw_page_info) if isinstance(raw_page_info, dict) else {}
+
     raw_list = feed.get("list")
     if raw_list is None:
         # 上游偶尔返回 feed 但不带 list，视为"本轮没有新闻"而非错误
-        return []
+        return [], page_info
     if not isinstance(raw_list, list):
         raise FeedParseError(f"feed.list 不是数组: {type(raw_list).__name__}")
 
@@ -194,7 +202,7 @@ def parse_feed(payload) -> list[dict]:
             continue
         if news is not None:
             items.append(news)
-    return items
+    return items, page_info
 
 
 # ── 行情 ────────────────────────────────────────────────────────────── #

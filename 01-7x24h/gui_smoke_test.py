@@ -84,6 +84,10 @@ def _raises(fn, exc_type) -> bool:
 class FakeNewsClient:
     """可控的快讯客户端。``payload`` 为 None 时模拟网络失败。"""
 
+    shared_pages: dict = {}
+    shared_page_infos: dict = {}
+    last_fetch_args: tuple | None = None
+
     def __init__(self, *args, **kwargs):
         self.payload: list[dict] = []
         self.error: Exception | None = None
@@ -91,9 +95,19 @@ class FakeNewsClient:
 
     def fetch(self, page: int = 1, page_size: int = 20) -> list[dict]:
         self.calls += 1
+        FakeNewsClient.last_fetch_args = (page, page_size)
         if self.error is not None:
             raise self.error
         return list(self.payload)
+
+    def fetch_page(self, page: int = 1, page_size: int = 50):
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        if page in FakeNewsClient.shared_pages:
+            return (list(FakeNewsClient.shared_pages[page]),
+                    dict(FakeNewsClient.shared_page_infos.get(page, {})))
+        return list(self.payload), {}
 
     def close(self) -> None:
         pass
@@ -258,6 +272,19 @@ try:
     check("非焦点 tag 时 is_focus=False", nn["is_focus"] is False and nn["tags"] == ["公司"])
     nd = normalize_news({"id": "d1", "rich_text": "纯文本 tag", "tag": ["宏观", "焦点", "宏观"]})
     check("字符串 tag 去重解析", nd["tags"] == ["宏观", "焦点"] and nd["is_focus"] is True)
+
+    from app.models import parse_feed_page
+    p_items, p_info = parse_feed_page({
+        "result": {"data": {"feed": {
+            "list": [{"id": "p1", "rich_text": "第一页快讯", "create_time": "2026-12-25 10:00:00"}],
+            "page_info": {"totalPage": 18, "totalNum": 900},
+        }}}
+    })
+    check("parse_feed_page 返回条目与 page_info",
+          len(p_items) == 1 and p_info.get("totalPage") == 18 and p_info.get("totalNum") == 900,
+          f"{p_info}")
+    check("parse_feed 兼容只返回列表",
+          len(parse_feed({"result": {"data": {"feed": {}}}})) == 0)
 except Exception as exc:
     check("快讯解析", False, str(exc))
     traceback.print_exc()
@@ -594,6 +621,7 @@ except Exception as exc:
 section("[11] 主窗口：初始化 / 增删 / 搜索 / 状态 / 抓取")
 try:
     mw = mod.MainWindow()
+    mw.set_focus_only(True, save=False)  # 测试固定初始筛选态，不受本机用户配置影响
     mw.show()
     app.processEvents()
     mw.fetcher_thread.stop()
@@ -754,7 +782,8 @@ try:
     check("有更早时 ▲ 可用", mini.btn_up.isEnabled())
     for _ in range(10):
         mini.show_older()
-    check("到最旧后 ▲ 禁用", not mini.btn_up.isEnabled())
+    check("到最旧后 ▲ 禁用（▲ 只做本地翻页，不自动加载）", not mini.btn_up.isEnabled())
+    check("到最旧后「更早」按钮变为可点", mini.btn_load_older.isEnabled())
 
     mini.add_news_batch([make_news(1, 2), make_news(2, 2)])
     check("已存在的条目不重复", len(mini.news_history) == 5)
@@ -800,7 +829,7 @@ try:
         labels.append(w.property("label") or w.text())
     total += max(0, lay.count() - 1) * lay.spacing()
     check("按钮栏顺序符合设计",
-          labels == ["▲", "▼", "最新", "焦点", "刷新", "清空", "实盘", "正常模式"],
+          labels == ["▲", "▼", "最新", "更早", "焦点", "刷新", "清空", "实盘"],
           f"got {labels}")
     check("按钮栏不溢出窗口宽度", total <= mini.width() - 10,
           f"需要 {total}px / 可用 {mini.width() - 10}px")
@@ -1229,7 +1258,7 @@ try:
     # ── 透明度：平时半透明，悬停或有焦点全实 ──
     check("平时按钮栏内容收起",
           mini.btn_up.isHidden() and mini.btn_fetch.isHidden()
-          and mini.btn_return.isHidden())
+          and mini.top_bar.isHidden() and mini.btn_load_older.isHidden())
     check("按钮栏容器始终占位", mini.btn_bar.height() == mini_mod.BAR_H,
           f"got {mini.btn_bar.height()}")
     check("平时按设定透明度", abs(mini.windowOpacity() - 0.6) < 0.01,
@@ -1468,7 +1497,7 @@ except Exception as exc:
 # ── 13. 设置对话框 ─────────────────────────────────────────────────── #
 section("[13] 设置对话框")
 try:
-    dlg = mod.SettingsDialog(mw)
+    dlg = mod.SettingsDialog(mw, config=config_mod.AppConfig(focus_only=True))
     check("对话框创建成功", dlg is not None)
     check("设置窗口足够宽（默认 >= 620）", dlg.width() >= 620, f"got {dlg.width()}")
     check("设置窗口无原生标题栏（无左上角图标）",
@@ -1711,6 +1740,330 @@ finally:
     _qs_focus.setValue("focus_only", _orig_focus_setting)
     _qs_focus.sync()
 
+# ── 15c. 每轮拉 50 条 + 手动点击「加载更早」分页 ────────────────────── #
+section("[15c] 默认 50 条抓取与手动点击「加载更早」分页")
+try:
+    from app.net import DEFAULT_PAGE_SIZE
+    from app.workers import OlderNewsLoaderThread
+
+    check("默认抓取单页条数为 50", DEFAULT_PAGE_SIZE == 50)
+
+    # NewsClient.fetch 默认 URL 带 page_size=50，fetch_page 返回 page_info
+    _captured_urls = []
+
+    class _FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"result": {"data": {"feed": {
+                "list": [{"id": "u1", "rich_text": "URL测试",
+                          "create_time": "2026-12-25 10:00:00"}],
+                "page_info": {"totalPage": 7, "totalNum": 330},
+            }}}}
+
+    class _FakeSession:
+        def get(self, url, timeout=None):
+            _captured_urls.append(url)
+            return _FakeResp()
+
+    nc = net_mod.NewsClient(session=_FakeSession())
+    _items1 = nc.fetch()
+    _items2, _pinfo2 = nc.fetch_page(page=3)
+    check("NewsClient.fetch 默认请求 page_size=50",
+          "page_size=50" in _captured_urls[0], _captured_urls[0])
+    check("fetch_page 指定页码并返回分页信息",
+          "page=3" in _captured_urls[1] and _pinfo2.get("totalPage") == 7,
+          f"{_captured_urls[1]} {_pinfo2}")
+
+    # 实时线程调用 fetch 时显式传 page_size=50
+    FakeNewsClient.last_fetch_args = None
+    ft_live = workers_mod.NewsFetcherThread(fetch_interval=600)
+    ft_live.start()
+    _t0 = time.time()
+    while FakeNewsClient.last_fetch_args is None and time.time() - _t0 < 3:
+        app.processEvents()
+        time.sleep(0.02)
+    ft_live.stop()
+    check("实时抓取线程按 page=1, page_size=50 请求",
+          FakeNewsClient.last_fetch_args == (1, 50),
+          f"got {FakeNewsClient.last_fetch_args}")
+
+    # 主窗口分页加载集成测试
+    mw.clear_all_news(confirm=False)
+    mw.set_focus_only(True, save=False)
+    mw.add_news([make_news(500, 1), make_news(501, 1)])
+    app.processEvents()
+    _top_id_before = mw.news_list.item(0)["id"]
+    _latest_before = mw.latest_news["id"]
+    _unread_before = set(mw._unread_ids)
+
+    def _older_raw(i, focus=False):
+        raw = make_news(i, 1)
+        raw["id"] = f"old{i}"
+        raw["time"] = f"2026-12-23 10:{i % 60:02d}:00"
+        raw["tags"] = ["焦点"] if focus else ["市场"]
+        raw["is_focus"] = focus
+        return raw
+
+    # 第 2 页含 2 条与当前重复 + 3 条新更早（1 条焦点、2 条非焦点），共 50 条里的样本
+    FakeNewsClient.shared_pages = {
+        2: [_older_raw(1, True), _older_raw(2, False), _older_raw(3, False),
+            dict(make_news(500, 1)), dict(make_news(501, 1))],
+        3: [_older_raw(4, False)],  # 非焦点，仅焦点下追加 0 条
+    }
+    FakeNewsClient.shared_page_infos = {
+        2: {"totalPage": 3, "totalNum": 150},
+        3: {"totalPage": 3, "totalNum": 150},
+    }
+
+    check("手动触发加载第 2 页返回 True", mw.load_older_news() is True)
+    check("加载进行中拒绝重复并发触发", mw.load_older_news() is False)
+    _t0 = time.time()
+    while mw._loading_older and time.time() - _t0 < 5:
+        app.processEvents()
+        time.sleep(0.02)
+    app.processEvents()
+    check("加载更早后台线程正常完成", mw._loading_older is False)
+    check("更早条目追加在尾部而不是顶部",
+          mw.news_list.item(0)["id"] == _top_id_before
+          and mw.news_list.count() == 3
+          and mw.news_list.item(2)["id"] == "old1",
+          f"ids={[n['id'] for n in mw.news_list.items()]}")
+    check("仅焦点模式下更早的非焦点快讯只进全量历史不进视图",
+          len(mw.all_news_history) == 5
+          and all(n["id"] not in {x["id"] for x in mw.news_list.items()}
+                  for n in mw.all_news_history if not n["is_focus"]))
+    check("加载更早不改变 latest_news 也不产生未读标记",
+          mw.latest_news["id"] == _latest_before
+          and mw._unread_ids == _unread_before
+          and mw.news_list.unread_count() == len(_unread_before))
+    check("更早页码推进到第 3 页", mw.older_page == 3, f"{mw.older_page}")
+
+    # 滚动到底（包括手动把滚动条拉到底）绝不自动触发加载
+    bar = mw.news_list.verticalScrollBar()
+    with patch.object(bar, "maximum", return_value=500):
+        bar.valueChanged.emit(500)
+    app.processEvents()
+    check("主窗口滚到底不自动触发加载（页码仍为 3 且未在加载）",
+          mw.older_page == 3 and mw._loading_older is False
+          and mw.news_list.count() == 3,
+          f"page={mw.older_page} loading={mw._loading_older} count={mw.news_list.count()}")
+
+    # 点击底部「加载更早快讯」按钮才加载第 3 页（totalPage=3 → 到底）
+    bar = mw.news_list.verticalScrollBar()
+    with patch.object(bar, "maximum", return_value=500), patch.object(bar, "value", return_value=100):
+        mw._sync_older_button()
+        check("未滚到最后时整个「加载更早」条隐藏",
+              mw.older_bar.isHidden())
+    with patch.object(bar, "maximum", return_value=500), patch.object(bar, "value", return_value=500):
+        mw._sync_older_button()
+        check("滚到最后时整个「加载更早」条才出现且可点",
+              not mw.older_bar.isHidden()
+              and mw.btn_load_older.isEnabled()
+              and mw.btn_load_older.text() == "加载更早快讯")
+    mw.btn_load_older.click()
+    app.processEvents()
+    check("点击加载后按钮立即禁用并显示加载中",
+          not mw.btn_load_older.isEnabled() and "正在加载" in mw.btn_load_older.text())
+    _t0 = time.time()
+    while mw._loading_older and time.time() - _t0 < 5:
+        app.processEvents()
+        time.sleep(0.02)
+    app.processEvents()
+    check("点击加载第 3 页且非焦点不追加可见条目",
+          mw.older_page == 4 and mw.news_list.count() == 3
+          and len(mw.all_news_history) == 6,
+          f"count={mw.news_list.count()} hist={len(mw.all_news_history)}")
+    check("到达 totalPage 后标记没有更多更早数据", mw._has_more_older is False)
+    check("到底后按钮禁用且显示已到最早",
+          not mw.btn_load_older.isEnabled() and mw.btn_load_older.text() == "已到最早快讯")
+    check("到底后继续触发不再发请求", mw.load_older_news() is False)
+
+    # 清空新闻后分页状态重置，按钮恢复可点
+    FakeNewsClient.shared_pages = {2: [_older_raw(9, True)]}
+    FakeNewsClient.shared_page_infos = {2: {"totalPage": 10, "totalNum": 500}}
+    mw.add_news([make_news(502, 1)])  # 保证有内容可清空
+    mw.clear_all_news(confirm=False)
+    check("清空后分页状态重置且按钮恢复可点",
+          mw.older_page == 2 and mw._has_more_older is True
+          and mw.btn_load_older.isEnabled()
+          and mw.btn_load_older.text() == "加载更早快讯")
+
+    # 右键菜单含「加载更早快讯」入口
+    _cap2 = {}
+    with patch.object(mod.QMenu, "exec",
+                      lambda self, *a, **k: _cap2.setdefault(
+                          "texts", [x.text() for x in self.actions() if x.text()])):
+        QApplication.sendEvent(mw, QContextMenuEvent(
+            QContextMenuEvent.Reason.Mouse, QPoint(5, 5), QPoint(200, 200)))
+    check("主窗口右键菜单含「加载更早快讯」",
+          "加载更早快讯" in _cap2.get("texts", []), f"{_cap2.get('texts')}")
+
+    FakeNewsClient.shared_pages = {}
+    FakeNewsClient.shared_page_infos = {}
+    mw.clear_all_news(confirm=False)
+finally:
+    FakeNewsClient.shared_pages = {}
+    FakeNewsClient.shared_page_infos = {}
+
+# ── 15d. 迷你窗手动加载更早与关闭按钮 ──────────────────────────────── #
+section("[15d] 迷你窗手动加载更早、长按不连刷请求与关闭按钮")
+try:
+    import app.windows.mini_window as mini_mod
+
+    def _mini_page_raw(tag, focus, t):
+        return {
+            "id": tag,
+            "rich_text": f"迷你分页测试 {tag}",
+            "plain": f"迷你分页测试 {tag}",
+            "time": t,
+            "create_time": t,
+            "images": [],
+            "source": "新浪7x24财经",
+            "tags": ["焦点"] if focus else ["市场"],
+            "is_focus": focus,
+        }
+
+    mini_cfg = config_mod.AppConfig(focus_only=True)
+    mm = mini_mod.MiniNewsWindow(config=mini_cfg)
+    base_items = [
+        normalize_news(_mini_page_raw(f"mb{i}", True, f"2026-12-25 10:00:0{i}"))
+        for i in (3, 2, 1)  # 新→旧：mb3 最新，mb1 最旧
+    ]
+    mm.set_news_history(base_items)
+    mm.show()
+    mm._hovered = True
+    mm._sync_bar_contents()
+    app.processEvents()
+    check("未到最后一条时「更早」按钮隐藏", mm.btn_load_older.isHidden())
+
+    # 本地翻页到最旧（mb1，index=2）
+    for _ in range(10):
+        mm.show_older()
+    check("迷你窗到最后一条时位置 1/3、▲ 禁用、「更早」才出现",
+          mm.lbl_position.text() == "1/3"
+          and not mm.btn_up.isEnabled() and not mm.btn_load_older.isHidden()
+          and mm.btn_load_older.isEnabled())
+
+    # ▲ 长按连翻 / 单击到最旧都绝不自动加载，也不弹确认
+    with patch.object(mm, "load_older_news", wraps=mm.load_older_news) as spy_load:
+        mm._auto_action = "older"
+        for _ in range(5):
+            mm._on_auto_repeat()
+        mm._stop_auto()
+        mm.btn_up.pressed.emit()
+        mm._stop_auto()
+        check("▲ 长按或到最旧单击都不自动向前加载",
+              spy_load.call_count == 0 and mm.current_index == 2)
+
+    FakeNewsClient.shared_pages = {
+        2: [_mini_page_raw("m_old_focus", True, "2026-12-25 09:59:00"),
+            _mini_page_raw("m_old_plain", False, "2026-12-25 09:58:00")],
+        3: [_mini_page_raw("m_last_focus", True, "2026-12-25 09:50:00")],
+    }
+    FakeNewsClient.shared_page_infos = {
+        2: {"totalPage": 3, "totalNum": 150},
+        3: {"totalPage": 3, "totalNum": 150},
+    }
+    # 点「更早」不弹任何确认框，直接拉取第 2 页，且不启动连翻定时器
+    from PyQt6.QtWidgets import QMessageBox as _QMB
+    with patch.object(_QMB, "question") as ask:
+        mm.btn_load_older.click()
+        check("点「更早」不弹确认框，直接触发加载且不开连翻定时器",
+              ask.call_count == 0 and mm._loading_older is True
+              and not mm._auto_timer.isActive() and not mm._initial_delay.isActive()
+              and mm.lbl_position.text() == "加载中")
+    _t0 = time.time()
+    while mm._loading_older and time.time() - _t0 < 5:
+        app.processEvents()
+        time.sleep(0.02)
+    app.processEvents()
+    visible_ids = [n["id"] for n in mm.news_history]
+    check("迷你窗加载更早后按焦点过滤并跳到新加载的第一条",
+          visible_ids == ["mb3", "mb2", "mb1", "m_old_focus"]
+          and mm.news_history[mm.current_index]["id"] == "m_old_focus",
+          f"ids={visible_ids} cur={mm.current_index}")
+    check("新加载的第一条也是可见更早点讯且页码推进到 3",
+          mm.older_page == 3 and mm.lbl_position.text() == "1/4"
+          and mm.btn_load_older.isEnabled())
+
+    # 右键菜单含「加载更早快讯」入口，到最后一条才可点
+    menu = mm._build_news_menu()
+    texts = [a.text() for a in menu.actions() if a.text()]
+    check("迷你窗右键菜单含「加载更早快讯」且到最后一条时可点",
+          "加载更早快讯" in texts
+          and all(a.isEnabled() for a in menu.actions()
+                  if a.text() == "加载更早快讯"))
+    menu.deleteLater()
+    mm.show_newer()
+    check("往新的一条翻后「更早」立即隐藏", mm.btn_load_older.isHidden())
+    menu_not_last = mm._build_news_menu()
+    check("未到最后一条时右键「加载更早快讯」禁用",
+          all(not a.isEnabled() for a in menu_not_last.actions()
+              if a.text() == "加载更早快讯"))
+    menu_not_last.deleteLater()
+    mm.show_older()
+
+    # 再次直接加载第 3 页（到达 totalPage）→ 隐藏加载入口
+    mm._request_load_older()
+    _t0 = time.time()
+    while mm._loading_older and time.time() - _t0 < 5:
+        app.processEvents()
+        time.sleep(0.02)
+    app.processEvents()
+    mm.show_older()  # 到最旧 m_last_focus
+    check("迷你窗到达 totalPage 后标记到底且「更早」隐藏",
+          mm._has_more_older is False and mm.load_older_news() is False
+          and mm.btn_load_older.isHidden()
+          and mm.news_history[mm.current_index]["id"] == "m_last_focus",
+          f"has_more={mm._has_more_older} idx={mm.current_index}")
+
+    # 用主窗口真实的 mini_window 验证「迷你窗加载更早 → 主窗口同步合并」信号链路
+    mw.clear_all_news(confirm=False)
+    mini_real = mw.mini_window
+    FakeNewsClient.shared_pages = {
+        2: [_mini_page_raw("shared_older_1", True, "2026-12-20 08:00:00")],
+    }
+    FakeNewsClient.shared_page_infos = {2: {"totalPage": 2}}
+    check("主窗口内置迷你窗手动触发加载更早",
+          mini_real.older_page == 2 and mini_real.load_older_news() is True)
+    _t0 = time.time()
+    while mini_real._loading_older and time.time() - _t0 < 5:
+        app.processEvents()
+        time.sleep(0.02)
+    app.processEvents()
+    check("迷你窗加载更早同步进主窗口 all_news_history 与主列表",
+          "shared_older_1" in {n["id"] for n in mw.all_news_history}
+          and any(n["id"] == "shared_older_1" for n in mw.news_list.items()))
+    mw.clear_all_news(confirm=False)
+    FakeNewsClient.shared_pages = {}
+    FakeNewsClient.shared_page_infos = {}
+
+    # 顶部一行放大/关闭图标：悬停浮出、位于时间行右侧、点击生效
+    mm._hovered = True
+    mm._sync_bar_contents()
+    check("顶部一行有放大/关闭图标且悬停可见",
+          not mm.top_bar.isHidden() and not mm.btn_expand.isHidden()
+          and not mm.btn_close.isHidden()
+          and mm.btn_expand.property("label") == "放大"
+          and mm.btn_close.property("label") == "关闭")
+    check("顶部图标位于窗口上方右侧而非底部栏",
+          mm.top_bar.geometry().top() < mm.btn_bar.geometry().top()
+          and mm.top_bar.geometry().right() >= mm.root.width() - 10,
+          f"top={mm.top_bar.geometry()} bar_top={mm.btn_bar.geometry().top()}")
+    _returned = []
+    mm.return_to_normal_mode.connect(lambda: _returned.append(True))
+    mm.btn_expand.click()
+    app.processEvents()
+    check("点放大图标触发返回正常模式", _returned == [True])
+    mm.btn_close.click()
+    app.processEvents()
+    check("点关闭图标后悬浮窗隐藏", not mm.isVisible())
+    mm._older_thread = None
+finally:
+    FakeNewsClient.shared_pages = {}
+    FakeNewsClient.shared_page_infos = {}
+
 # ── 16. 网络层错误分类 ─────────────────────────────────────────────── #
 section("[16] 网络层：错误分类与重试配置")
 try:
@@ -1880,13 +2233,22 @@ except Exception as exc:
 # ── 17. 单实例锁 ───────────────────────────────────────────────────── #
 section("[17] 单实例锁")
 try:
+    import tempfile as _tempfile
     import xinlang_news_fetcher as entry
-    lock1 = entry._acquire_single_instance_lock()
-    check("首个实例拿到锁", lock1 is not None)
-    if lock1 is not None:
-        lock2 = entry._acquire_single_instance_lock()
-        check("第二个实例被拒绝", lock2 is None)
-        lock1.unlock()
+    # 隔离锁文件目录：避免用户本机正开着 XinlangNews（或 WatchDOG 自动拉起实例）时
+    # 占住 %TEMP% 下的共享锁文件导致测试误报。tempfile.tempdir 需同步覆盖缓存值。
+    _old_tempdir = _tempfile.tempdir
+    _iso_dir = _tempfile.mkdtemp(prefix="xl_lock_test_")
+    _tempfile.tempdir = _iso_dir
+    try:
+        lock1 = entry._acquire_single_instance_lock()
+        check("首个实例拿到锁", lock1 is not None)
+        if lock1 is not None:
+            lock2 = entry._acquire_single_instance_lock()
+            check("第二个实例被拒绝", lock2 is None)
+            lock1.unlock()
+    finally:
+        _tempfile.tempdir = _old_tempdir
 except Exception as exc:
     check("单实例锁", False, str(exc))
     traceback.print_exc()

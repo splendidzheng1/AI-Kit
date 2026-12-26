@@ -183,6 +183,12 @@ def build_global_qss() -> str:
     #MiniWindowRoot[engaged="true"] #MiniTickerBody {{
         color: {SOLID_TEXT};
     }}
+    /* 迷你窗顶部一行右侧放大/关闭图标：不画底色，不压住时间行 */
+    #MiniTopBar {{
+        background-color: transparent;
+        border: none;
+    }}
+
     /* 迷你按钮栏：只在鼠标移上去时浮出，自身不画底色 */
     #MiniBar {{
         background-color: transparent;
@@ -425,6 +431,29 @@ def build_global_qss() -> str:
     #ErrorHint {{
         color: {WARN};
         font-size: {FS_SMALL}px;
+    }}
+
+    /* ── 加载更早条（纯手动点击）────────────────────────────────── */
+    #OlderBar {{
+        background-color: {BG_CARD};
+        border-top: 1px solid {BORDER_SUBTLE};
+    }}
+    #LoadOlderButton {{
+        background-color: transparent;
+        color: {TEXT_MUTED};
+        border: none;
+        border-radius: 0px;
+        padding: 3px 10px;
+        font-size: {FS_CAPTION}px;
+    }}
+    #LoadOlderButton:hover {{
+        background-color: {BG_ELEVATED_HOVER};
+        color: {TEXT_PRIMARY};
+    }}
+    #LoadOlderButton:disabled {{
+        background-color: transparent;
+        color: {TEXT_MUTED};
+        border: none;
     }}
 
     /* ── 状态栏 ───────────────────────────────────────────────── */
