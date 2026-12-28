@@ -13,10 +13,10 @@
 - **文字上只选字，空白处按下即拖**。正文（QTextEdit）里点在**实际字符上**无论
   按多久都只选字/复制，不抢拖动；行末右侧空白、行间与下方留白、时间行、价格
   卡片、按钮栏空白处按下即可拖窗口；按钮本身专用于长按连翻。
-- **平时半透明，悬停或拿到焦点时真正全实**。``mini_opacity`` 决定平时有多淡
-  （设成 0 也有 0.25 的下限，不会真的消失）。鼠标移上去、或者点一下让它成为
-  当前窗口，窗口透明度拉到 1.0 **并且** 底板换成不带 alpha 的纯色——只做前者
-  的话，底板自身的 alpha 会让桌面继续从面板里透出来，看着就是"没变实"。
+- **平时半透明，仅鼠标悬停时真正全实**。``mini_opacity`` 决定平时有多淡
+  （设成 0 也有 0.25 的下限，不会真的消失）。只要鼠标离开窗口，哪怕窗口仍有
+  焦点也立刻恢复透明；悬停时窗口透明度拉到 1.0 **并且** 底板换成不带 alpha
+  的纯色——只做前者的话，底板自身的 alpha 会让桌面继续透出来，看着就是"没变实"。
 - **按钮栏悬停才浮出**，移开立刻收回。右键菜单里保留全部操作，不展开也能用。
 - **悬停状态有兜底轮询**。只在光标下 ``show()``、或几何变化吞掉 enter/leave
   时，事件会丢；这里按真实光标位置周期校正，丢了也能自愈。
@@ -50,9 +50,10 @@ from ..models import INST_BY_CODE, normalize_news
 from ..net import DEFAULT_PAGE_SIZE
 from ..widgets.buttons import IconButton, TextButton
 from ..widgets.common import make_tag_badges, set_prop
-from ..widgets.price_card import PriceCard
+from ..widgets.price_card import PriceCard, SparklineWidget
 from ..widgets.scroll import HorizontalWheelScrollArea
 from ..workers import OlderNewsLoaderThread
+from .price_detail_dialog import PriceDetailDialog
 
 log = logging.getLogger(__name__)
 
@@ -377,7 +378,14 @@ class MiniNewsWindow(QWidget):
 
         self.price_cards: dict[str, PriceCard] = {}
         self.price_data: dict[str, dict] = {}
+        self._price_dialogs: dict[str, PriceDetailDialog] = {}
         self.current_view = 0  # 0=快讯, 1=实盘
+
+        # 行情停滞检测：超过阈值没拿到新报价时，卡片与折线图标出「停滞」
+        self._stale_check = QTimer(self)
+        self._stale_check.setInterval(5000)
+        self._stale_check.timeout.connect(self._refresh_price_staleness)
+        self._stale_check.start()
 
         self._hovered = False
         self._fade: QPropertyAnimation | None = None
@@ -486,6 +494,7 @@ class MiniNewsWindow(QWidget):
             if inst is None:
                 continue
             card = PriceCard(inst, self.price_node_count)
+            card.detail_requested.connect(self._open_price_detail)
             self.price_cards[code] = card
             self.cards_layout.addWidget(card)
         self.cards_layout.addStretch(1)
@@ -650,7 +659,7 @@ class MiniNewsWindow(QWidget):
         self._sync_bar_contents()
 
     def _idle_opacity(self) -> float:
-        """空闲（既没悬停也没有焦点）时的透明度——**按用户设定走**。
+        """鼠标不在窗口上时的透明度——**按用户设定走**。
 
         设成 0 也不会真的隐形：完全隐形等于把窗口变成"幽灵"，用户会以为程序
         崩了，也没法把鼠标移上去唤醒它。所以这里有个下限，只保证"很淡"，
@@ -659,8 +668,8 @@ class MiniNewsWindow(QWidget):
         return max(MIN_IDLE_OPACITY, min(1.0, max(0.0, float(self.default_opacity))))
 
     def _is_engaged(self) -> bool:
-        """用户此刻是否正在看这个窗口：鼠标在上面，或者它是当前活动窗口。"""
-        return self._hovered or self.isActiveWindow()
+        """只按鼠标是否在窗口上判定，焦点不参与（鼠标离开即恢复透明）。"""
+        return self._hovered
 
     def _sync_engaged_style(self, engaged: bool) -> None:
         """把「是否全实」同步到面板底板。
@@ -680,11 +689,11 @@ class MiniNewsWindow(QWidget):
         self.root.update()
 
     def apply_opacity(self) -> None:
-        """按「是否在看它」重算透明度与底板。
+        """只按「鼠标是否在窗口上」重算透明度与底板。
 
-        悬停**或**有焦点 → 窗口透明度 1.0 **且** 底板换成纯色，保证读的时候
-        清楚；两者都没有 → 回到 ``_idle_opacity()`` + 半透明底板。设置对话框
-        改完透明度后也必须调用一次。
+        鼠标在窗口上 → 窗口透明度 1.0 **且** 底板换成纯色；鼠标不在（哪怕仍有
+        键盘焦点）→ 回到 ``_idle_opacity()`` + 半透明底板。设置对话框改完透明度
+        后也必须调用一次。
         """
         engaged = self._is_engaged()
         self.setWindowOpacity(1.0 if engaged else self._idle_opacity())
@@ -717,8 +726,7 @@ class MiniNewsWindow(QWidget):
         super().leaveEvent(event)
 
     def focusInEvent(self, event):
-        # 点过一下窗口（键盘翻页）后即使鼠标移开也保持不透明，否则一边用键盘
-        # 翻页一边看半透明的字会很吃力。
+        # 只重算透明度：鼠标不在窗口上时，即便拿到键盘焦点也保持透明。
         self.apply_opacity()
         super().focusInEvent(event)
 
@@ -802,6 +810,35 @@ class MiniNewsWindow(QWidget):
     def _is_text_select_source(self, obj) -> bool:
         """obj 是否属于可选文字的 QTextEdit（含其 viewport）。"""
         return self._text_edit_of(obj) is not None
+
+    def _over_price_detail(self, gp: QPoint) -> bool:
+        """全局光标是否落在可见的详细图表浮层上（此时绝不能拖动迷你窗）。"""
+        for dialog in list(self._price_dialogs.values()):
+            if dialog.isVisible() and dialog.frameGeometry().contains(gp):
+                return True
+        src = QApplication.widgetAt(gp)
+        if isinstance(src, QWidget):
+            w = src
+            while w is not None:
+                if isinstance(w, PriceDetailDialog):
+                    return True
+                w = w.parentWidget()
+        return False
+
+    def _is_spark_source(self, obj) -> bool:
+        """obj 是否是迷你折线图（点击它要打开详细图表，不能当拖窗处理）。
+
+        注意：Qt 6 在无边框 Tool 窗上可能把原生鼠标事件投给 QWindow，
+        它没有 ``parentWidget()``，必须先做 QWidget 类型判断。
+        """
+        if not isinstance(obj, QWidget):
+            return False
+        w = obj
+        while w is not None and w is not self:
+            if isinstance(w, SparklineWidget):
+                return True
+            w = w.parentWidget()
+        return False
 
     def _is_on_text(self, obj, global_pos: QPoint) -> bool:
         """全局坐标是否落在正文**实际有字符**的区域上。
@@ -904,6 +941,13 @@ class MiniNewsWindow(QWidget):
         except Exception:
             return
         gp = QCursor.pos()
+        if self._over_price_detail(gp):
+            # 详情浮层盖在迷你窗上方：只让图表自己平移/缩放，迷你窗绝不能跟着动
+            if left_down:
+                if self._lp_dragging or self._lp_press_global is not None:
+                    self._end_long_press()
+                self._lp_cancelled = True
+            return
         if not left_down:
             # 只复位由轮询接管的候选；若候选来自 Qt 事件（如触控板/合成输入），
             # 交给 Qt 的 MouseButtonRelease 去清，避免两条路径互相打架。
@@ -919,7 +963,11 @@ class MiniNewsWindow(QWidget):
         if self._lp_press_global is None:
             if not self._lp_cancelled and self.frameGeometry().contains(gp):
                 src = QApplication.widgetAt(gp)
+                if not self._is_drag_source(src):
+                    # 光标下的控件不属于本迷你窗（例如详情浮层/其他顶层窗）
+                    return
                 if (self._nearest_button(src) is not None
+                        or self._is_spark_source(src)
                         or (self._is_text_select_source(src)
                             and self._is_on_text(src, gp))):
                     # 点在文字上 → 只选字/复制；点在正文空白 → 可拖窗口；
@@ -967,6 +1015,7 @@ class MiniNewsWindow(QWidget):
         if et == QEvent.Type.MouseButtonPress:
             if event.button() == Qt.MouseButton.LeftButton:
                 if (self._nearest_button(obj) is not None
+                        or self._is_spark_source(obj)
                         or (self._is_text_select_source(obj)
                             and self._is_on_text(obj, event.globalPosition().toPoint()))):
                     # 点在文字上只选字、按钮只连翻，都不启动拖窗判定；
@@ -1088,7 +1137,14 @@ class MiniNewsWindow(QWidget):
     def close_mini(self) -> None:
         """关闭（隐藏）迷你悬浮窗；主窗口或托盘不受影响。"""
         self._stop_auto()
+        for dialog in list(self._price_dialogs.values()):
+            dialog.close()
         self.hide()
+
+    def closeEvent(self, event) -> None:
+        for dialog in list(self._price_dialogs.values()):
+            dialog.close()
+        super().closeEvent(event)
 
     def _request_load_older(self) -> None:
         """点击「更早」直接加载，不弹确认；仅在当前已到最后一条时可用。"""
@@ -1556,6 +1612,48 @@ class MiniNewsWindow(QWidget):
             if card is not None:
                 card.update_price(data)
         self.price_data.update(price_data)
+        self._refresh_price_staleness()
+
+    def _price_stale_threshold(self) -> float:
+        """判定停滞的秒数：至少 30 秒，或 3 倍行情轮询间隔。"""
+        return float(max(30, int(self.price_interval) * 3))
+
+    def _refresh_price_staleness(self) -> None:
+        """无新报价超过阈值时，把卡片与折线图标为停滞；新报价到达即恢复。"""
+        now = time.monotonic()
+        threshold = self._price_stale_threshold()
+        for card in self.price_cards.values():
+            card.set_stale(now - card.last_received_at > threshold)
+
+    @staticmethod
+    def _place_price_detail(dialog: PriceDetailDialog) -> None:
+        """以当前鼠标为中心弹出，保证打开时鼠标就在组件上；移出即自动关闭。"""
+        pos = QCursor.pos()
+        screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        x = min(max(avail.left(), pos.x() - dialog.width() // 2),
+                avail.right() - dialog.width())
+        y = min(max(avail.top(), pos.y() - dialog.height() // 2),
+                avail.bottom() - dialog.height())
+        dialog.move(x, y)
+
+    def _open_price_detail(self, card: PriceCard) -> None:
+        """点击折线图后打开/激活该品种的详细图表窗口。"""
+        code = card.inst["code"]
+        dialog = self._price_dialogs.get(code)
+        if dialog is not None and dialog.isVisible():
+            self._place_price_detail(dialog)
+            dialog.raise_()
+            dialog.activateWindow()
+            return
+        # 顶层无父窗口：move()/pos() 与鼠标全局坐标同一基准，弹出位置才准确
+        dialog = PriceDetailDialog(card)
+        self._price_dialogs[code] = dialog
+        dialog.destroyed.connect(lambda _=None, c=code: self._price_dialogs.pop(c, None))
+        self._place_price_detail(dialog)
+        dialog.show()
 
     def apply_price_settings(self, interval: int, node_count: int,
                              card_order: list[str]) -> None:

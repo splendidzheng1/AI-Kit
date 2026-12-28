@@ -15,11 +15,14 @@
 
 from __future__ import annotations
 
+import time
 from datetime import datetime
 
-from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer
-from PyQt6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
-from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
+from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import (QColor, QFont, QLinearGradient, QPainter, QPainterPath,
+                         QPen)
+from PyQt6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QSizePolicy,
+                             QVBoxLayout, QWidget)
 
 from .. import theme
 from .common import dpr, set_prop
@@ -31,14 +34,20 @@ FLASH_MS = 550
 
 
 class SparklineWidget(QWidget):
-    """迷你折线图：涨红跌绿，带面积渐变与基线。"""
+    """迷你折线图：涨红跌绿，带面积渐变与基线；点击可打开详细图表。"""
+
+    clicked = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._points: list[float] = []
+        self._stale = False
+        self._press_pos = None
         self.setMinimumHeight(26)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        # 必须接收鼠标事件，否则点击无法打开详细图表；拖窗由迷你窗过滤器
+        # 识别 SparklineWidget 后主动避让。
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def set_points(self, points) -> None:
         new_points = list(points) if points else []
@@ -50,6 +59,31 @@ class SparklineWidget(QWidget):
     def points(self) -> list[float]:
         return list(self._points)
 
+    def set_stale(self, stale: bool) -> None:
+        stale = bool(stale)
+        if stale == self._stale:
+            return
+        self._stale = stale
+        self.update()
+
+    def is_stale(self) -> bool:
+        return self._stale
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_pos = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._press_pos is not None:
+            dist = (event.position().toPoint() - self._press_pos).manhattanLength()
+            self._press_pos = None
+            if dist <= 8 and self.rect().contains(event.position().toPoint()):
+                self.clicked.emit()
+        else:
+            self._press_pos = None
+        super().mouseReleaseEvent(event)
+
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -59,13 +93,15 @@ class SparklineWidget(QWidget):
             return
 
         points = self._points
+        stale_color = QColor(theme.WARN)
         if len(points) < 2:
             # 数据不足时画一条基线占位，而不是留白
-            pen = QPen(QColor(theme.BORDER_STRONG))
+            pen = QPen(stale_color if self._stale else QColor(theme.BORDER_STRONG))
             pen.setWidthF(1.0)
             pen.setStyle(Qt.PenStyle.DashLine)
             painter.setPen(pen)
             painter.drawLine(QPointF(2, h / 2), QPointF(w - 2, h / 2))
+            self._paint_stale_hint(painter, w, h, stale_color)
             painter.end()
             return
 
@@ -74,8 +110,10 @@ class SparklineWidget(QWidget):
         if prange <= 0:
             prange = 1.0
 
-        # 涨红跌绿（中国市场惯例）；首尾相等视为持平
-        if points[-1] > points[0]:
+        # 涨红跌绿（中国市场惯例）；首尾相等视为持平；停滞时用警告色虚线
+        if self._stale:
+            color = stale_color
+        elif points[-1] > points[0]:
             color = QColor(theme.UP)
         elif points[-1] < points[0]:
             color = QColor(theme.DOWN)
@@ -127,6 +165,8 @@ class SparklineWidget(QWidget):
         pen.setWidthF(1.6)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        if self._stale:
+            pen.setStyle(Qt.PenStyle.DashLine)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(line)
@@ -138,11 +178,26 @@ class SparklineWidget(QWidget):
         end = coords[-1]
         painter.drawEllipse(QRectF(end.x() - radius, end.y() - radius,
                                    radius * 2, radius * 2))
+        self._paint_stale_hint(painter, w, h, stale_color)
         painter.end()
+
+    def _paint_stale_hint(self, painter: QPainter, w: int, h: int,
+                          color: QColor) -> None:
+        if not self._stale:
+            return
+        font = QFont()
+        font.setPointSizeF(6.5)
+        painter.setFont(font)
+        painter.setPen(color)
+        painter.drawText(QRectF(0, 0, w - 2, h - 1),
+                         Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                         "停滞·点击查看")
 
 
 class PriceCard(QFrame):
     """单个品种卡片：名称 + 涨跌幅 / 价格 / 折线图。"""
+
+    detail_requested = pyqtSignal(object)
 
     def __init__(self, inst: dict, node_count: int = 30, parent=None):
         super().__init__(parent)
@@ -152,6 +207,10 @@ class PriceCard(QFrame):
         self.data_history: list[tuple] = []
         self._last_price: float | None = None
         self._last_change: float | None = None
+        # 数据鲜活度：单调时钟记录最近一次真正收到报价的时刻，用于判定停滞
+        self.last_received_at = time.monotonic()
+        self.last_update_time = None
+        self.is_stale = False
 
         self.setObjectName("PriceCard")
         self.setFixedHeight(96)
@@ -184,9 +243,11 @@ class PriceCard(QFrame):
         self.lbl_price.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(self.lbl_price)
 
-        # ③ 折线图
+        # ③ 折线图（可点击查看详情）
         self.spark = SparklineWidget()
+        self.spark.clicked.connect(lambda: self.detail_requested.emit(self))
         layout.addWidget(self.spark, 1)
+        self._refresh_tooltip()
 
         self._flash_timer = QTimer(self)
         self._flash_timer.setSingleShot(True)
@@ -201,6 +262,9 @@ class PriceCard(QFrame):
 
         if price is None:
             return  # 无报价（停牌/未开盘），保留上一帧画面
+
+        self.last_received_at = time.monotonic()
+        self.last_update_time = ts
 
         # 外汇无涨跌幅字段 → 相对历史首点自算
         if change is None and self.data_history:
@@ -222,9 +286,33 @@ class PriceCard(QFrame):
         self.data_history.append((ts, price, change))
         self._trim_history()
 
-        if not unchanged:
-            recent = [p for _, p, _ in self.data_history[-self.node_count:] if p is not None]
-            self.spark.set_points(recent)
+        # 即使价格没变也刷新窗口点集：上游持续返回相同报价时，时间窗口
+        # 应随采样推进，而不是把图永久钉在最后一次变动上。
+        recent = [p for _, p, _ in self.data_history[-self.node_count:] if p is not None]
+        self.spark.set_points(recent)
+        self._refresh_tooltip()
+
+    def set_stale(self, stale: bool) -> None:
+        """标记「一段时间没拿到新报价」，让停滞态显式可见而非静默冻结。"""
+        stale = bool(stale)
+        if stale == self.is_stale:
+            return
+        self.is_stale = stale
+        set_prop(self, "stale", "true" if stale else "")
+        self.spark.set_stale(stale)
+        self._refresh_tooltip()
+
+    def history(self) -> list[tuple]:
+        return list(self.data_history)
+
+    def _refresh_tooltip(self) -> None:
+        last = self.last_update_time
+        last_str = last.strftime("%H:%M:%S") if isinstance(last, datetime) else (
+            str(last)[-8:] if last else "--")
+        lines = [f"{self.inst['name']} · 点击查看详细图表", f"最后更新：{last_str}"]
+        if self.is_stale:
+            lines.append("数据停滞：暂未获得新报价，图形保留最后值")
+        self.spark.setToolTip("\n".join(lines))
 
     def _apply_change(self, change: float | None) -> None:
         if change is None:

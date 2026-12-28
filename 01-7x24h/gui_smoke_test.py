@@ -27,10 +27,10 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from PyQt6.QtCore import QEvent, QPoint, QRect, Qt, QTimer  # noqa: E402
+from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer  # noqa: E402
 from PyQt6.QtGui import QContextMenuEvent, QFontMetrics  # noqa: E402
 from PyQt6.QtTest import QTest  # noqa: E402
-from PyQt6.QtWidgets import QApplication  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QWidget  # noqa: E402
 
 import app.config as config_mod  # noqa: E402
 import app.net as net_mod  # noqa: E402
@@ -615,6 +615,60 @@ try:
     check("全等数据不崩溃", True)
 except Exception as exc:
     check("价格卡片", False, str(exc))
+    traceback.print_exc()
+
+# ── 10b. 折线图停滞提示与点击详情 ─────────────────────────────────── #
+section("[10b] 折线图：停滞可视化 / 点击信号 / 价格不变时窗口推进")
+try:
+    c2 = PriceCard(INSTRUMENTS[0], node_count=10)
+    t0 = datetime(2026, 12, 28, 14, 30, 0)
+    for i in range(12):
+        c2.update_price({"price": 3000.0 + (i % 2), "change_pct": 0.1,
+                         "timestamp": t0 + timedelta(seconds=i)})
+    _len_before = len(c2.data_history)
+    _recv_before = c2.last_received_at
+    c2.update_price({"price": 3000.0 + (11 % 2), "change_pct": 0.1,
+                     "timestamp": t0 + timedelta(seconds=12)})
+    check("价格不变也记录新采样点",
+          len(c2.data_history) == _len_before + 1
+          and c2.last_received_at >= _recv_before)
+
+    check("折线图接收鼠标事件（可点击）",
+          not c2.spark.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
+    check("折线图为手型指针",
+          c2.spark.cursor().shape() == Qt.CursorShape.PointingHandCursor)
+
+    _clicked = []
+    _detail = []
+    c2.spark.clicked.connect(lambda: _clicked.append(1))
+    c2.detail_requested.connect(lambda x: _detail.append(x))
+    c2.spark.resize(120, 30)
+    QTest.mouseClick(c2.spark, Qt.MouseButton.LeftButton, pos=QPoint(30, 15))
+    check("点击折线图发出 clicked 与 detail_requested",
+          len(_clicked) == 1 and _detail == [c2],
+          f"clicked={len(_clicked)}, detail={len(_detail)}")
+
+    QTest.mousePress(c2.spark, Qt.MouseButton.LeftButton, pos=QPoint(5, 5))
+    QTest.mouseMove(c2.spark, pos=QPoint(60, 5))
+    QTest.mouseRelease(c2.spark, Qt.MouseButton.LeftButton, pos=QPoint(60, 5))
+    check("在折线图上拖动不误触发点击", len(_clicked) == 1,
+          f"clicked={len(_clicked)}")
+
+    c2.set_stale(True)
+    check("长时间无新报价可标记停滞",
+          c2.is_stale and c2.spark.is_stale()
+          and c2.property("stale") == "true")
+    check("停滞提示含最后更新时间与点击引导",
+          "数据停滞" in c2.spark.toolTip()
+          and "点击查看详细图表" in c2.spark.toolTip()
+          and "14:30:12" in c2.spark.toolTip(),
+          c2.spark.toolTip())
+    c2.set_stale(False)
+    check("新报价到达后停滞态可恢复",
+          not c2.is_stale and not c2.spark.is_stale()
+          and c2.property("stale") == "")
+except Exception as exc:
+    check("价格卡片停滞与点击", False, str(exc))
     traceback.print_exc()
 
 # ── 11. 主窗口 ─────────────────────────────────────────────────────── #
@@ -1255,7 +1309,7 @@ try:
         mini._sync_bar_contents()
         mini.apply_opacity()
 
-    # ── 透明度：平时半透明，悬停或有焦点全实 ──
+    # ── 透明度：平时半透明，仅鼠标悬停才全实（焦点不影响）──
     check("平时按钮栏内容收起",
           mini.btn_up.isHidden() and mini.btn_fetch.isHidden()
           and mini.top_bar.isHidden() and mini.btn_load_older.isHidden())
@@ -1270,15 +1324,17 @@ try:
 
     with patch.object(mini, "isActiveWindow", return_value=True):
         mini.apply_opacity()
-        check("有焦点时完全不透明", mini.windowOpacity() == 1.0,
+        check("有焦点但鼠标不在仍保持透明",
+              abs(mini.windowOpacity() - 0.6) < 0.01,
               f"got {mini.windowOpacity()}")
-        check("有焦点时底板全实", mini.root.property("engaged") == "true",
+        check("有焦点但鼠标不在底板仍半透明",
+              mini.root.property("engaged") == "false",
               f"got {mini.root.property('engaged')!r}")
     with patch.object(mini, "isActiveWindow", return_value=False):
         mini.apply_opacity()
-        check("失去焦点回到设定透明度", abs(mini.windowOpacity() - 0.6) < 0.01,
+        check("失去焦点维持设定透明度", abs(mini.windowOpacity() - 0.6) < 0.01,
               f"got {mini.windowOpacity()}")
-        check("失去焦点底板恢复半透明",
+        check("失去焦点底板维持半透明",
               mini.root.property("engaged") == "false",
               f"got {mini.root.property('engaged')!r}")
 
@@ -1412,7 +1468,7 @@ try:
           mini_mod.NEWS_CONTENT_H < 190 and mini.height() < 216,
           f"NEWS_CONTENT_H={mini_mod.NEWS_CONTENT_H} height={mini.height()}")
 
-    # 主窗口：不置顶、平时淡化、悬停或拿到焦点全实
+    # 主窗口：不置顶、平时淡化、仅鼠标悬停才全实
     check("主窗口不强制置顶",
           not (mw.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
     mw._hovered = False
@@ -1436,7 +1492,8 @@ try:
 
     with patch.object(mw, "isActiveWindow", return_value=True):
         mw._apply_idle_opacity()
-        check("主窗口拿到焦点恢复不透明", mw.windowOpacity() == 1.0,
+        check("主窗口有焦点但鼠标不在仍保持透明",
+              abs(mw.windowOpacity() - main_window_mod.IDLE_OPACITY) < 0.01,
               f"got {mw.windowOpacity()}")
 
     # 主窗口悬停兜底轮询
@@ -1492,6 +1549,194 @@ try:
           f"got {QApplication.clipboard().text()!r}")
 except Exception as exc:
     check("单一形态", False, str(exc))
+    traceback.print_exc()
+
+# ── 12c. 实盘折线图：点击详情 / 停滞检测 / 拖窗避让 ────────────────── #
+section("[12c] 实盘折线图：点击打开详细图表 / 停滞检测 / 拖窗避让")
+try:
+    from PyQt6.QtCore import QPointF
+    from PyQt6.QtGui import QWheelEvent
+    from app.windows.price_detail_dialog import PriceDetailDialog
+
+    def _wheel(widget, delta, pos=QPoint(150, 60)):
+        ev = QWheelEvent(QPointF(pos), QPointF(widget.mapToGlobal(pos)), QPoint(),
+                         QPoint(0, delta), Qt.MouseButton.NoButton,
+                         Qt.KeyboardModifier.NoModifier,
+                         Qt.ScrollPhase.NoScrollPhase, False)
+        QApplication.sendEvent(widget, ev)
+
+    mini = mw.mini_window
+    mini.price_interval = 8
+    code = INSTRUMENTS[0]["code"]
+    pc = mini.price_cards[code]
+    ts = datetime(2026, 12, 28, 14, 40, 0)
+    for i in range(120):
+        mini.update_prices({code: {"price": 3500 + (i % 20) * 0.5,
+                                   "change_pct": 0.2,
+                                   "timestamp": ts + timedelta(seconds=i)}})
+
+    check("迷你窗识别折线图为点击源", mini._is_spark_source(pc.spark))
+    check("折线图判定兼容 QWindow 等非 QWidget 事件源",
+          mini._is_spark_source(QObject()) is False)
+    pc.spark.resize(120, 30)
+    QTest.mousePress(pc.spark, Qt.MouseButton.LeftButton, pos=QPoint(10, 10))
+    check("折线图按下不进入拖窗候选",
+          mini._lp_press_global is None and not mini._lp_timer.isActive())
+    QTest.mouseRelease(pc.spark, Qt.MouseButton.LeftButton, pos=QPoint(10, 10))
+    app.processEvents()
+
+    dialog = mini._price_dialogs.get(code)
+    check("点击折线图打开详细图表窗口",
+          isinstance(dialog, PriceDetailDialog) and dialog.isVisible(),
+          f"got {dialog}")
+    check("详细图表标题含品种名称",
+          INSTRUMENTS[0]["name"] in dialog.windowTitle(),
+          dialog.windowTitle())
+    check("标题不显示上游代码",
+          dialog.lbl_title.text() == INSTRUMENTS[0]["name"]
+          and code not in dialog.lbl_title.text(),
+          dialog.lbl_title.text())
+    check("详情窗口无底部小字描述",
+          not [w for w in dialog.findChildren(QWidget)
+               if w.objectName() == "PriceDetailHint"])
+    check("详细图表统计含采样与最后更新时间",
+          "采样" in dialog.lbl_stats.text() and "最后更新" in dialog.lbl_stats.text(),
+          dialog.lbl_stats.text())
+    check("详细图表可正常绘制", not dialog.chart.grab().isNull())
+    check("详情窗口紧凑不显眼",
+          dialog.width() <= 460 and dialog.height() <= 280
+          and not (dialog.windowFlags() & Qt.WindowType.WindowCloseButtonHint)
+          and bool(dialog.windowFlags() & Qt.WindowType.FramelessWindowHint),
+          f"{dialog.width()}x{dialog.height()} flags={dialog.windowFlags()}")
+    check("详情窗口无图标按钮",
+          not [w for w in dialog.findChildren(QWidget)
+               if w.objectName() == "IconButton"],
+          "detail dialog contains icon buttons")
+    check("详情窗口无关闭按钮",
+          not [w for w in dialog.findChildren(QWidget)
+               if w.objectName() == "PriceDetailClose"])
+
+    # 暂停自动关闭轮询，稳定验证内容、图表平移与状态刷新
+    with patch.object(dialog, "_poll_hover", lambda: None):
+        _pos_before = dialog.pos()
+        QTest.mousePress(dialog.chart, Qt.MouseButton.LeftButton, pos=QPoint(100, 60))
+        check("按住图表进入平移态", dialog.chart._panning)
+        QTest.mouseMove(dialog.chart, pos=QPoint(220, 60))
+        check("拖动只平移图表内容，窗口不动",
+              dialog.pos() == _pos_before
+              and 0 < dialog.chart._pan_offset < 60,
+              f"pos={dialog.pos()} before={_pos_before} pan={dialog.chart._pan_offset}")
+        QTest.mouseRelease(dialog.chart, Qt.MouseButton.LeftButton,
+                           pos=QPoint(220, 60))
+        check("松开后平移态复位", not dialog.chart._panning)
+
+        _points_before = dialog.chart._visible_points
+        _wheel(dialog.chart, 120)
+        check("滚轮向上放大图表（可见点数减少）",
+              dialog.chart._visible_points < _points_before
+              and dialog.isVisible(),
+              f"{_points_before} -> {dialog.chart._visible_points}")
+        _wheel(dialog.chart, -120)
+        check("滚轮向下缩小图表（可见点数恢复）",
+              dialog.chart._visible_points == _points_before,
+              f"{dialog.chart._visible_points} vs {_points_before}")
+
+        # 真实场景回归：只有 28 个采样点时，默认一屏放得下，缩放后仍可拖动平移
+        short_code = INSTRUMENTS[1]["code"]
+        short_card = mini.price_cards[short_code]
+        for i in range(28):
+            mini.update_prices({short_code: {"price": 3600 + i * 0.3,
+                                             "change_pct": 0.1,
+                                             "timestamp": ts + timedelta(seconds=i)}})
+        short_card.spark.resize(120, 30)
+        QTest.mousePress(short_card.spark, Qt.MouseButton.LeftButton, pos=QPoint(10, 10))
+        QTest.mouseRelease(short_card.spark, Qt.MouseButton.LeftButton, pos=QPoint(10, 10))
+        app.processEvents()
+        short_dialog = mini._price_dialogs.get(short_code)
+        check("少量采样点时也能打开详情图",
+              isinstance(short_dialog, PriceDetailDialog) and short_dialog.isVisible())
+        _short_pos = short_dialog.pos()
+        _wheel(short_dialog.chart, 120)
+        check("少量采样点滚轮放大后进入可平移区间",
+              short_dialog.chart._visible_points < 28
+              and short_dialog.chart._pan_offset > 0,
+              f"visible={short_dialog.chart._visible_points} "
+              f"offset={short_dialog.chart._pan_offset}")
+        QTest.mousePress(short_dialog.chart, Qt.MouseButton.LeftButton, pos=QPoint(100, 60))
+        QTest.mouseMove(short_dialog.chart, pos=QPoint(220, 60))
+        check("少量采样点放大后拖动可平移且窗口不动",
+              short_dialog.pos() == _short_pos
+              and short_dialog.chart._pan_offset < 28 - short_dialog.chart._visible_points,
+              f"pos={short_dialog.pos()} offset={short_dialog.chart._pan_offset}")
+        QTest.mouseRelease(short_dialog.chart, Qt.MouseButton.LeftButton,
+                           pos=QPoint(220, 60))
+        short_dialog.close()
+        app.processEvents()
+
+        # 原生轮询回归：详情浮层盖在迷你窗上方时，拖动图表不能带动迷你窗
+        mini.show()
+        mini.move(dialog.frameGeometry().center() - QPoint(50, 40))
+        app.processEvents()
+        _orig_async = mini_mod.ctypes.windll.user32.GetAsyncKeyState
+        _orig_cursor = mini_mod.QCursor.pos
+        try:
+            _ms = {"down": True, "pos": dialog.chart.mapToGlobal(QPoint(120, 60))}
+            mini_mod.ctypes.windll.user32.GetAsyncKeyState = (
+                lambda k: 0x8000 if _ms["down"] and k == 0x01 else 0)
+            mini_mod.QCursor.pos = staticmethod(lambda: _ms["pos"])
+            _mini_pos_before = mini.pos()
+            mini._poll_native_drag()
+            _ms["pos"] = _ms["pos"] + QPoint(60, 30)
+            mini._poll_native_drag()
+            check("拖动详情图时迷你窗不跟着移动",
+                  mini.pos() == _mini_pos_before and not mini._lp_dragging,
+                  f"mini={mini.pos()} before={_mini_pos_before} "
+                  f"detail={dialog.frameGeometry()} cursor={_ms['pos']}")
+        finally:
+            mini_mod.ctypes.windll.user32.GetAsyncKeyState = _orig_async
+            mini_mod.QCursor.pos = _orig_cursor
+            mini._end_long_press()
+
+        _dlg_id = id(dialog)
+        mini._open_price_detail(pc)
+        check("重复点击复用同一详情窗口",
+              id(mini._price_dialogs.get(code)) == _dlg_id)
+
+        pc.last_received_at -= 100
+        mini._refresh_price_staleness()
+        dialog.refresh()
+        check("超过阈值无新报价标记停滞",
+              pc.is_stale and dialog.chart._stale
+              and "数据停滞" in dialog.lbl_stats.text(),
+              dialog.lbl_stats.text())
+
+        mini.update_prices({code: {"price": 3510.0, "change_pct": 0.35,
+                                   "timestamp": ts + timedelta(seconds=60)}})
+        dialog.refresh()
+        check("新报价到达后停滞态与详情同步恢复",
+              not pc.is_stale and not dialog.chart._stale
+              and "实时" in dialog.lbl_stats.text(),
+              dialog.lbl_stats.text())
+
+    # 鼠标在组件上保持可见，移出即自动关闭，且不改变原视图状态
+    mini_state_before = (mini.isVisible(), mini.current_view)
+    dialog._shown_at = time.monotonic() - 1
+    with patch("app.windows.price_detail_dialog.QCursor.pos",
+               return_value=dialog.frameGeometry().center()):
+        dialog._poll_hover()
+        check("鼠标在组件上时保持可见", dialog.isVisible())
+    with patch("app.windows.price_detail_dialog.QCursor.pos",
+               return_value=QPoint(0, 0)):
+        dialog._poll_hover()
+        check("鼠标移出组件后自动关闭", not dialog.isVisible(),
+              f"frame={dialog.frameGeometry()} panning={dialog.chart._panning}")
+    check("收起详情不改变原视图状态",
+          (mini.isVisible(), mini.current_view) == mini_state_before,
+          f"before={mini_state_before}, after={(mini.isVisible(), mini.current_view)}")
+    dialog.close()
+    app.processEvents()
+except Exception as exc:
+    check("实盘折线图详情", False, str(exc))
     traceback.print_exc()
 
 # ── 13. 设置对话框 ─────────────────────────────────────────────────── #
@@ -1861,6 +2106,17 @@ try:
               not mw.older_bar.isHidden()
               and mw.btn_load_older.isEnabled()
               and mw.btn_load_older.text() == "加载更早快讯")
+
+    # 真实滚到底：最后一张卡片必须完整停在悬浮条上方，不被「加载更早」条遮挡
+    bar.setValue(bar.maximum())
+    app.processEvents()
+    mw._sync_older_button()
+    last_card = mw.news_list.card_at(mw.news_list.count() - 1)
+    card_bottom = last_card.mapTo(mw.centralWidget(),
+                                  QPoint(0, last_card.height())).y()
+    check("滚到底时最后一条卡片不被「加载更早」条遮挡",
+          not mw.older_bar.isHidden() and card_bottom <= mw.older_bar.geometry().top(),
+          f"card_bottom={card_bottom}, bar_top={mw.older_bar.geometry().top()}")
     mw.btn_load_older.click()
     app.processEvents()
     check("点击加载后按钮立即禁用并显示加载中",

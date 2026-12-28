@@ -63,6 +63,9 @@ class VirtualNewsList(QAbstractScrollArea):
         self._active_index = -1
         self._rendering = False
         self._at_top = True
+        # 尾部额外滚动留白（像素）：供宿主窗口在列表底部悬浮「加载更早」等条，
+        # 滚到底时最后一张卡片仍完整停在悬浮条上方，不会被遮住。
+        self._bottom_padding = 0
 
         self.setFrameStyle(0)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
@@ -78,6 +81,18 @@ class VirtualNewsList(QAbstractScrollArea):
         self._empty_label.hide()
 
     # ── 数据 ────────────────────────────────────────────────────── #
+    def set_bottom_padding(self, px: int) -> None:
+        """设置尾部滚动留白并重算滚动范围（不新增任何卡片或控件）。"""
+        self._bottom_padding = max(0, int(px))
+        if self._offsets_dirty:
+            self._rebuild_offsets()
+        bar = self.verticalScrollBar()
+        total = self._offsets[-1] if self._offsets else 0
+        bar.setRange(0, max(0, total + self._bottom_padding - self.viewport().height()))
+
+    def bottom_padding(self) -> int:
+        return self._bottom_padding
+
     def count(self) -> int:
         return len(self._items)
 
@@ -290,12 +305,15 @@ class VirtualNewsList(QAbstractScrollArea):
         vh = max(1, self.viewport().height())
         value = bar.value()
 
+        # 尾部留白区域会被悬浮条占用，可见范围要扣掉它，避免定位到底部时
+        # 最后一条落到悬浮条后面。
+        content_vh = max(1, vh - self._bottom_padding)
         if align_center:
-            value = top - max(0, (vh - self._heights[index]) // 2)
+            value = top - max(0, (content_vh - self._heights[index]) // 2)
         elif top < value:
             value = top - MARGIN
-        elif bottom > value + vh:
-            value = bottom - vh + MARGIN
+        elif bottom > value + content_vh:
+            value = bottom - content_vh + MARGIN
         else:
             return
         bar.setValue(max(0, value))
@@ -412,7 +430,7 @@ class VirtualNewsList(QAbstractScrollArea):
         vh = self.viewport().height()
         bar = self.verticalScrollBar()
         total = self._offsets[-1] if self._offsets else 0
-        bar.setRange(0, max(0, total - vh))
+        bar.setRange(0, max(0, total + self._bottom_padding - vh))
         bar.setPageStep(max(1, vh))
         bar.setSingleStep(24)
 

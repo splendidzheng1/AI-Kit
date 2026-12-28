@@ -47,8 +47,10 @@ GLOBAL_HOTKEY = "shift+space"
 SEARCH_DEBOUNCE_MS = 220
 # 手动抓取按钮的兜底恢复时间（毫秒）：万一线程没回调也别一直灰着。
 FETCH_BUSY_TIMEOUT_MS = 20000
-# 主窗口空闲（既没悬停也没有焦点）时的透明度。0.45 足够看清内容，又不会在
-# 别人屏幕上成为焦点；鼠标移上去或拿到焦点立刻恢复 1.0。
+# 「加载更早」悬浮条高度；虚拟列表尾部预留同高留白，保证最后一条不被遮挡。
+OLDER_BAR_H = 30
+# 主窗口空闲（仅鼠标不在窗口上）时的透明度。0.45 足够看清内容，又不会在
+# 别人屏幕上成为焦点；鼠标移上去立刻恢复 1.0。
 IDLE_OPACITY = 0.45
 # 悬停兜底轮询间隔（毫秒）。与迷你窗保持一致。
 HOVER_POLL_MS = 150
@@ -204,6 +206,8 @@ class MainWindow(QMainWindow):
 
         # 虚拟新闻列表
         self.news_list = VirtualNewsList()
+        # 尾部预留悬浮「加载更早」条的高度，滚到底时最后一条完整露出
+        self.news_list.set_bottom_padding(OLDER_BAR_H)
         self.news_list.contextMenuRequested.connect(self._news_context_menu)
         self.news_list.countChanged.connect(lambda _: self._refresh_counts())
         self.news_list.atTopChanged.connect(self._on_at_top_changed)
@@ -238,16 +242,25 @@ class MainWindow(QMainWindow):
         self._show_empty_hint()
 
     def _position_older_bar(self) -> None:
-        """把「加载更早」条贴着状态栏上沿悬浮，不参与主布局。"""
+        """把「加载更早」条贴着状态栏上沿悬浮，不参与主布局。
+
+        列表尾部已预留同高留白，所以这里只覆盖空白区、不会挡住任何卡片。
+        """
         bar = getattr(self, "older_bar", None)
         status = getattr(self, "status_bar", None)
         root = self.centralWidget()
         if bar is None or status is None or root is None:
             return
-        h = 30
-        bar.setGeometry(1, max(0, root.height() - status.height() - h),
-                        max(1, root.width() - 2), h)
+        h = OLDER_BAR_H
+        status_top = status.geometry().top()
+        y = status_top - h if status_top > 0 else root.height() - status.height() - h
+        bar.setGeometry(1, max(0, y), max(1, root.width() - 2), h)
         bar.raise_()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # 首次 show 后布局才落定，此时重新贴合状态栏上沿
+        self._position_older_bar()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -534,16 +547,15 @@ class MainWindow(QMainWindow):
 
     # ── 主窗口透明度 ────────────────────────────────────────────── #
     def _apply_idle_opacity(self) -> None:
-        """按「用户此刻是否在看它」重算透明度。
+        """只按「鼠标是否在窗口上」重算透明度，焦点不参与判定。
 
-        悬停**或**有焦点 → 1.0 完全不透明，保证读的时候清楚；两者都没有 →
-        淡到 ``IDLE_OPACITY``。主窗口不强制置顶（``WindowStaysOnTopHint`` 不设），
-        所以它和其他窗口一样按点击顺序叠放；配合空闲淡化，平时不会在屏幕上抢视线。
+        鼠标在窗口上 → 1.0 完全不透明；鼠标不在（哪怕窗口仍有键盘焦点）→
+        淡到 ``IDLE_OPACITY``。主窗口不强制置顶，配合空闲淡化，平时不会抢视线。
 
         主窗口底板是纯色 ``#14161a``（无 alpha），所以把窗口透明度拉到 1.0
         就是真的全实，不需要像迷你窗那样额外换底板颜色。
         """
-        if self._hovered or self.isActiveWindow():
+        if self._hovered:
             self.setWindowOpacity(1.0)
         else:
             self.setWindowOpacity(IDLE_OPACITY)
@@ -681,6 +693,9 @@ class MainWindow(QMainWindow):
         if bar_widget is None or btn is None:
             return
         at_bottom = self._at_list_bottom()
+        if at_bottom:
+            # 布局可能因窗口显隐/缩放变化，出现前重新贴合状态栏上沿
+            self._position_older_bar()
         bar_widget.setVisible(at_bottom)
         if not at_bottom:
             return

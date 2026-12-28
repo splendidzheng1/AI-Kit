@@ -406,6 +406,10 @@ def build_global_qss() -> str:
         background-color: rgba(31, 191, 117, 0.16);
         border-color: {DOWN};
     }}
+    /* 长时间未收到新报价：细边框转警告色，配合折线虚线与「停滞」提示 */
+    #PriceCard[stale="true"] {{
+        border-color: rgba(240, 169, 59, 0.45);
+    }}
     #PriceName {{
         color: {TEXT_SECONDARY};
         font-size: {FS_CAPTION}px;
@@ -421,6 +425,42 @@ def build_global_qss() -> str:
         font-size: {FS_CAPTION}px;
         font-weight: 600;
         font-family: {FONT_MONO};
+    }}
+
+    /* ── 品种详细图表窗口：紧凑低对比，不抢视线 ───────────────── */
+    #PriceDetailDialog {{
+        background-color: transparent;
+    }}
+    #PriceDetailRoot {{
+        background-color: rgba(20, 22, 26, 0.94);
+        border: 1px solid {BORDER_SUBTLE};
+        border-radius: {RADIUS_MD}px;
+    }}
+    #PriceDetailTitle {{
+        color: {TEXT_SECONDARY};
+        font-size: 11px;
+        font-weight: 600;
+    }}
+    #PriceDetailPrice {{
+        color: {TEXT_PRIMARY};
+        font-size: 15px;
+        font-weight: 700;
+        font-family: {FONT_MONO};
+    }}
+    #PriceDetailChange {{
+        font-size: 10px;
+        font-weight: 600;
+        font-family: {FONT_MONO};
+    }}
+    #PriceDetailStats {{
+        color: {TEXT_MUTED};
+        font-size: 9px;
+        font-family: {FONT_MONO};
+    }}
+    #PriceDetailChart {{
+        background-color: rgba(27, 30, 36, 0.55);
+        border: 1px solid {BORDER_SUBTLE};
+        border-radius: {RADIUS_SM}px;
     }}
 
     /* ── 空态 / 错误态 ────────────────────────────────────────── */
