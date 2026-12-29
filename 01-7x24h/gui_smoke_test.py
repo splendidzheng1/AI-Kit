@@ -44,6 +44,8 @@ from app.widgets.news_card import NewsCard, measure_card_height  # noqa: E402
 from app.widgets.virtual_list import VirtualNewsList  # noqa: E402
 
 app = QApplication.instance() or QApplication(sys.argv)
+# 测试全程使用独立的 QSettings 命名空间，避免污染用户真实的配置注册表
+config_mod.ORG_NAME, config_mod.APP_NAME = "AI-Kit-Test", "XinlangNewsTest"
 app.setStyle("Fusion")
 app.setStyleSheet(theme.build_global_qss())
 
@@ -836,8 +838,14 @@ try:
     check("有更早时 ▲ 可用", mini.btn_up.isEnabled())
     for _ in range(10):
         mini.show_older()
-    check("到最旧后 ▲ 禁用（▲ 只做本地翻页，不自动加载）", not mini.btn_up.isEnabled())
-    check("到最旧后「更早」按钮变为可点", mini.btn_load_older.isEnabled())
+    check("到最旧后 ▲ 仍保持可点（再点确认加载更早）",
+          mini.btn_up.isEnabled() and mini._has_more_older)
+    mini._has_more_older = False
+    mini._update_nav_buttons()
+    check("已到上游最早分页后 ▲ 才禁用", not mini.btn_up.isEnabled())
+    mini._has_more_older = True
+    mini._update_nav_buttons()
+    check("迷你窗不再提供底部「更早」按钮", not hasattr(mini, "btn_load_older"))
 
     mini.add_news_batch([make_news(1, 2), make_news(2, 2)])
     check("已存在的条目不重复", len(mini.news_history) == 5)
@@ -883,7 +891,7 @@ try:
         labels.append(w.property("label") or w.text())
     total += max(0, lay.count() - 1) * lay.spacing()
     check("按钮栏顺序符合设计",
-          labels == ["▲", "▼", "最新", "更早", "焦点", "刷新", "清空", "实盘"],
+          labels == ["▲", "▼", "最新", "焦点", "刷新", "清空", "实盘"],
           f"got {labels}")
     check("按钮栏不溢出窗口宽度", total <= mini.width() - 10,
           f"需要 {total}px / 可用 {mini.width() - 10}px")
@@ -1312,7 +1320,7 @@ try:
     # ── 透明度：平时半透明，仅鼠标悬停才全实（焦点不影响）──
     check("平时按钮栏内容收起",
           mini.btn_up.isHidden() and mini.btn_fetch.isHidden()
-          and mini.top_bar.isHidden() and mini.btn_load_older.isHidden())
+          and mini.top_bar.isHidden())
     check("按钮栏容器始终占位", mini.btn_bar.height() == mini_mod.BAR_H,
           f"got {mini.btn_bar.height()}")
     check("平时按设定透明度", abs(mini.windowOpacity() - 0.6) < 0.01,
@@ -1795,6 +1803,40 @@ try:
     check("行情间隔已下发到线程", mw.price_fetcher_thread.interval == 8)
     check("迷你窗节点数已更新", mw.mini_window.price_node_count == 45)
     check("迷你窗透明度已更新", mw.mini_window.default_opacity == 0.5)
+    check("迷你窗 max_cards 随设置同步为 2000", mw.mini_window.max_cards == 2000)
+
+    # 回归：max_cards=2000 时迷你窗不再被硬编码 1000 截断，位置分母可超过 1000
+    _mw = mw.mini_window
+    _saved_all, _saved_focus = list(_mw.all_news_history), _mw.focus_only
+    _saved_idx = _mw.current_index
+    try:
+        _mw.set_focus_only(False)
+        _mw.set_max_cards(2000)
+        _mw.set_news_history([])
+        _bulk = [{"id": f"mc-{i}", "time": f"2026-12-29 00:{i % 60:02d}:{i % 60:02d}",
+                  "plain": f"历史{i}", "tags": [], "is_focus": False}
+                 for i in range(1500)]
+        _mw.add_news_batch(_bulk)
+        check("max_cards=2000 时迷你窗可保留超过 1000 条历史",
+              len(_mw.all_news_history) == 1500 and len(_mw.news_history) == 1500,
+              f"got {len(_mw.all_news_history)}")
+        check("位置指示分母按实际历史显示而非封顶 1000",
+              _mw.lbl_position.text().endswith("/1500"),
+              f"got {_mw.lbl_position.text()}")
+        _mw.set_max_cards(1000)
+        check("上限调回 1000 后迷你窗按新上限裁剪",
+              len(_mw.all_news_history) == 1000 and _mw.max_cards == 1000)
+    finally:
+        _mw.set_focus_only(_saved_focus)
+        _mw.set_max_cards(2000)
+        _mw.set_news_history(_saved_all)
+        _mw.current_index = min(_saved_idx, max(0, len(_mw.news_history) - 1))
+        if _mw.news_history:
+            _mw._display_at_index()
+        else:
+            _mw._clear_card_area()
+            _mw._show_empty_placeholder()
+            _mw._update_nav_buttons()
 
     from PyQt6.QtCore import QSettings
     saved = QSettings(config_mod.ORG_NAME, config_mod.APP_NAME)
@@ -2163,7 +2205,7 @@ finally:
     FakeNewsClient.shared_page_infos = {}
 
 # ── 15d. 迷你窗手动加载更早与关闭按钮 ──────────────────────────────── #
-section("[15d] 迷你窗手动加载更早、长按不连刷请求与关闭按钮")
+section("[15d] 迷你窗▲到最旧确认加载更早、无更早按钮与关闭按钮")
 try:
     import app.windows.mini_window as mini_mod
 
@@ -2191,26 +2233,32 @@ try:
     mm._hovered = True
     mm._sync_bar_contents()
     app.processEvents()
-    check("未到最后一条时「更早」按钮隐藏", mm.btn_load_older.isHidden())
+    check("迷你窗底部无「更早」按钮", not hasattr(mm, "btn_load_older"))
 
-    # 本地翻页到最旧（mb1，index=2）
-    for _ in range(10):
-        mm.show_older()
-    check("迷你窗到最后一条时位置 1/3、▲ 禁用、「更早」才出现",
-          mm.lbl_position.text() == "1/3"
-          and not mm.btn_up.isEnabled() and not mm.btn_load_older.isHidden()
-          and mm.btn_load_older.isEnabled())
-
-    # ▲ 长按连翻 / 单击到最旧都绝不自动加载，也不弹确认
-    with patch.object(mm, "load_older_news", wraps=mm.load_older_news) as spy_load:
-        mm._auto_action = "older"
-        for _ in range(5):
-            mm._on_auto_repeat()
+    # 本地按 ▲ 翻到最旧（mb1，index=2）的过程中不弹确认、不发请求
+    from PyQt6.QtWidgets import QMessageBox as _QMB
+    mm.show_latest()
+    with patch.object(_QMB, "question", return_value=_QMB.StandardButton.Yes) as ask_local:
+        mm.btn_up.pressed.emit()
         mm._stop_auto()
         mm.btn_up.pressed.emit()
         mm._stop_auto()
-        check("▲ 长按或到最旧单击都不自动向前加载",
-              spy_load.call_count == 0 and mm.current_index == 2)
+        check("▲ 翻到最旧的过程中只做本地翻页，不弹确认不发请求",
+              mm.current_index == 2 and mm.lbl_position.text() == "1/3"
+              and ask_local.call_count == 0)
+    check("到最旧后 ▲ 仍保持可点且位置为 1/3",
+          mm.btn_up.isEnabled() and mm.lbl_position.text() == "1/3")
+
+    # 已到最旧后再点 ▲，取消确认则不加载，位置与数据都不变
+    with patch.object(_QMB, "question",
+                      return_value=_QMB.StandardButton.No) as ask_no:
+        mm.btn_up.pressed.emit()
+        mm.btn_up.released.emit()
+        check("到最旧再点 ▲ 弹出确认框，选否后不加载且停在原位",
+              ask_no.call_count == 1 and mm._loading_older is False
+              and mm.current_index == 2 and mm.older_page == 2
+              and not mm._auto_timer.isActive()
+              and not mm._initial_delay.isActive())
 
     FakeNewsClient.shared_pages = {
         2: [_mini_page_raw("m_old_focus", True, "2026-12-25 09:59:00"),
@@ -2221,12 +2269,13 @@ try:
         2: {"totalPage": 3, "totalNum": 150},
         3: {"totalPage": 3, "totalNum": 150},
     }
-    # 点「更早」不弹任何确认框，直接拉取第 2 页，且不启动连翻定时器
-    from PyQt6.QtWidgets import QMessageBox as _QMB
-    with patch.object(_QMB, "question") as ask:
-        mm.btn_load_older.click()
-        check("点「更早」不弹确认框，直接触发加载且不开连翻定时器",
-              ask.call_count == 0 and mm._loading_older is True
+    # 到最旧再点 ▲，确认「是」后拉取第 2 页，且不启动连翻定时器
+    with patch.object(_QMB, "question",
+                      return_value=_QMB.StandardButton.Yes) as ask_yes:
+        mm.btn_up.pressed.emit()
+        mm.btn_up.released.emit()
+        check("到最旧点 ▲ 选是后触发加载且不开连翻定时器",
+              ask_yes.call_count == 1 and mm._loading_older is True
               and not mm._auto_timer.isActive() and not mm._initial_delay.isActive()
               and mm.lbl_position.text() == "加载中")
     _t0 = time.time()
@@ -2241,7 +2290,7 @@ try:
           f"ids={visible_ids} cur={mm.current_index}")
     check("新加载的第一条也是可见更早点讯且页码推进到 3",
           mm.older_page == 3 and mm.lbl_position.text() == "1/4"
-          and mm.btn_load_older.isEnabled())
+          and mm.btn_up.isEnabled())
 
     # 右键菜单含「加载更早快讯」入口，到最后一条才可点
     menu = mm._build_news_menu()
@@ -2252,25 +2301,29 @@ try:
                   if a.text() == "加载更早快讯"))
     menu.deleteLater()
     mm.show_newer()
-    check("往新的一条翻后「更早」立即隐藏", mm.btn_load_older.isHidden())
+    check("往新的一条翻后 ▲ 正常可用且本地还有更早",
+          mm.btn_up.isEnabled() and mm.current_index == 2)
     menu_not_last = mm._build_news_menu()
     check("未到最后一条时右键「加载更早快讯」禁用",
           all(not a.isEnabled() for a in menu_not_last.actions()
               if a.text() == "加载更早快讯"))
     menu_not_last.deleteLater()
-    mm.show_older()
+    mm.show_older()  # 纯本地回到最旧 index=3，不弹确认
 
-    # 再次直接加载第 3 页（到达 totalPage）→ 隐藏加载入口
-    mm._request_load_older()
+    # 确认后再次加载第 3 页（到达 totalPage）→ 最旧处 ▲ 禁用且不再弹确认
+    with patch.object(_QMB, "question",
+                      return_value=_QMB.StandardButton.Yes) as ask_p3:
+        mm._request_load_older()
+        check("最旧处 _request_load_older 经确认发起第 3 页请求",
+              ask_p3.call_count == 1 and mm._loading_older is True)
     _t0 = time.time()
     while mm._loading_older and time.time() - _t0 < 5:
         app.processEvents()
         time.sleep(0.02)
     app.processEvents()
-    mm.show_older()  # 到最旧 m_last_focus
-    check("迷你窗到达 totalPage 后标记到底且「更早」隐藏",
+    check("迷你窗到达 totalPage 后标记到底且最旧处 ▲ 禁用",
           mm._has_more_older is False and mm.load_older_news() is False
-          and mm.btn_load_older.isHidden()
+          and not mm.btn_up.isEnabled()
           and mm.news_history[mm.current_index]["id"] == "m_last_focus",
           f"has_more={mm._has_more_older} idx={mm.current_index}")
 

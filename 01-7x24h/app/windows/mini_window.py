@@ -42,8 +42,8 @@ from PyQt6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QKeySequence,
                          QPalette, QShortcut)
 from PyQt6.QtWidgets import (QAbstractButton, QApplication, QFrame,
                              QGraphicsOpacityEffect, QHBoxLayout, QLabel, QMenu,
-                             QScrollBar, QStackedWidget, QTextEdit, QToolTip,
-                             QVBoxLayout, QWidget)
+                             QMessageBox, QScrollBar, QStackedWidget, QTextEdit,
+                             QToolTip, QVBoxLayout, QWidget)
 
 from ..config import AppConfig
 from ..models import INST_BY_CODE, normalize_news
@@ -63,7 +63,7 @@ MINI_MODE_DEFAULT_OPACITY = 0.6
 # "幽灵"，用户会以为程序崩了，也没法把鼠标移上去唤醒它。
 MIN_IDLE_OPACITY = 0.25
 # 位置指示器最多显示多少条（超出用省略）。
-MAX_HISTORY = 1000
+MAX_HISTORY = 1000  # 默认兜底值，运行时实际上限跟随设置的 max_cards（self.max_cards）
 
 # ── 尺寸令牌 ────────────────────────────────────────────────────────── #
 # 宽度固定；高度也固定——窗口高度随内容跳来跳去会把整个右下角锚点带着抖，
@@ -350,6 +350,8 @@ class MiniNewsWindow(QWidget):
         self.price_card_order = list(cfg.price_card_order)
         # 焦点筛选：all_news_history 存全量，news_history 存当前过滤视图（新→旧）
         self.focus_only = bool(cfg.focus_only)
+        # 历史保留上限跟随设置里的「历史保留条数」（max_cards），不再写死 1000
+        self.max_cards = int(getattr(cfg, "max_cards", None) or MAX_HISTORY)
         self.all_news_history: list[dict] = []
         # 「加载更早」分页状态：仅明确单次点击 / 右键菜单触发，长按连翻绝不联网
         self.older_page = 2
@@ -540,8 +542,9 @@ class MiniNewsWindow(QWidget):
 
         btn_layout.addStretch(1)
 
-        self.btn_up = IconButton("up", "上一条（更早）· 键盘 ↑ / 长按连翻",
-                                 size=MINI_ICON_SIZE)
+        self.btn_up = IconButton(
+            "up", "上一条（更早）· 到最旧后再点可加载更早（需确认）",
+            size=MINI_ICON_SIZE)
         self.btn_up.setProperty("label", "▲")
         self.btn_up.pressed.connect(lambda: self._start_auto("older"))
         self.btn_up.released.connect(self._stop_auto)
@@ -558,11 +561,6 @@ class MiniNewsWindow(QWidget):
         self.btn_latest.setProperty("label", "最新")
         self.btn_latest.clicked.connect(self.show_latest)
         btn_layout.addWidget(self.btn_latest)
-
-        self.btn_load_older = TextButton("更早", "加载更早快讯（仅到最后一条时出现，点击直接加载）")
-        self.btn_load_older.setProperty("label", "更早")
-        self.btn_load_older.clicked.connect(self._request_load_older)
-        btn_layout.addWidget(self.btn_load_older)
 
         self.btn_focus = TextButton("仅焦点", "只显示焦点快讯 (Ctrl+Shift+F)",
                                     checkable=True)
@@ -609,10 +607,6 @@ class MiniNewsWindow(QWidget):
         self.btn_up.setVisible(show and in_news)
         self.btn_down.setVisible(show and in_news)
         self.btn_latest.setVisible(show and in_news)
-        # 「更早」只在翻到最旧一条、且上游还有更早分页时才出现
-        at_last = bool(self.news_history) and self.current_index >= len(self.news_history) - 1
-        self.btn_load_older.setVisible(show and in_news and at_last
-                                       and self._has_more_older)
         self.btn_focus.setVisible(show and in_news)
         self.btn_fetch.setVisible(show)
         self.btn_clear.setVisible(show)
@@ -1102,7 +1096,7 @@ class MiniNewsWindow(QWidget):
         at_last = bool(self.news_history) and self.current_index >= len(self.news_history) - 1
         action_older.setEnabled(at_last and self._has_more_older
                                 and not self._loading_older and self.current_view == 0)
-        action_older.setToolTip("仅到最后一条时可点，点击直接加载")
+        action_older.setToolTip("到最后一条时可点，确认后加载")
         action_older.triggered.connect(self._request_load_older)
 
         count = len(self.news_history)
@@ -1147,13 +1141,24 @@ class MiniNewsWindow(QWidget):
         super().closeEvent(event)
 
     def _request_load_older(self) -> None:
-        """点击「更早」直接加载，不弹确认；仅在当前已到最后一条时可用。"""
+        """在已到最后一条时弹出确认框；用户确认后才加载更早快讯。"""
         total = len(self.news_history)
         if (self.current_view != 0 or total <= 0
                 or self.current_index < total - 1
                 or self._loading_older or not self._has_more_older):
             return
-        self.load_older_news()
+        # 先停掉长按连翻定时器并复位按钮按下态，避免模态确认框弹出期间继续触发
+        self._stop_auto()
+        self.btn_up.setDown(False)
+        reply = QMessageBox.question(
+            self,
+            "加载更早快讯",
+            "已经到最后一条了，是否加载更早的快讯？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.load_older_news()
 
     # ── 手动加载更早（分页）────────────────────────────────────── #
     def load_older_news(self) -> bool:
@@ -1221,8 +1226,8 @@ class MiniNewsWindow(QWidget):
         if fresh_older:
             self.all_news_history.extend(fresh_older)
             self.all_news_history.sort(key=lambda n: n.get("time", ""), reverse=True)
-            if len(self.all_news_history) > MAX_HISTORY:
-                self.all_news_history = self.all_news_history[:MAX_HISTORY]
+            if len(self.all_news_history) > self.max_cards:
+                self.all_news_history = self.all_news_history[:self.max_cards]
             self._rebuild_history()
 
         # 跳到本次新加载出的第一条更早点讯；本页全被焦点过滤或全重复则保持原位
@@ -1281,8 +1286,8 @@ class MiniNewsWindow(QWidget):
                      if 0 <= self.current_index < len(self.news_history) else None)
         self.all_news_history.extend(to_add)
         self.all_news_history.sort(key=lambda n: n.get("time", ""), reverse=True)
-        if len(self.all_news_history) > MAX_HISTORY:
-            self.all_news_history = self.all_news_history[:MAX_HISTORY]
+        if len(self.all_news_history) > self.max_cards:
+            self.all_news_history = self.all_news_history[:self.max_cards]
         self._rebuild_history()
         if [n.get("id") for n in self.news_history] == old_visible_ids:
             self._update_nav_buttons()
@@ -1409,8 +1414,8 @@ class MiniNewsWindow(QWidget):
         for news in to_add:
             self.all_news_history.insert(0, news)
 
-        if len(self.all_news_history) > MAX_HISTORY:
-            self.all_news_history = self.all_news_history[:MAX_HISTORY]
+        if len(self.all_news_history) > self.max_cards:
+            self.all_news_history = self.all_news_history[:self.max_cards]
 
         self._rebuild_history()
         # 新来的全被焦点过滤掉了：保持用户当前浏览位置不变
@@ -1420,9 +1425,31 @@ class MiniNewsWindow(QWidget):
         self.current_index = 0
         self._display_at_index()
 
+    def set_max_cards(self, max_cards: int) -> None:
+        """更新历史保留上限（与主窗口 ``max_cards`` 一致）并按需裁剪。"""
+        self.max_cards = max(1, int(max_cards))
+        if len(self.all_news_history) <= self.max_cards:
+            return
+        anchor_id = (self.news_history[self.current_index].get("id")
+                     if 0 <= self.current_index < len(self.news_history) else None)
+        self.all_news_history = self.all_news_history[:self.max_cards]
+        self._rebuild_history()
+        idx = 0
+        if anchor_id is not None:
+            idx = next((i for i, n in enumerate(self.news_history)
+                        if n.get("id") == anchor_id), 0)
+        self.current_index = min(max(0, idx), max(0, len(self.news_history) - 1))
+        if self.news_history:
+            self._display_at_index()
+        else:
+            self._clear_card_area()
+            self._show_empty_placeholder()
+            self._relayout()
+            self._update_nav_buttons()
+
     def set_news_history(self, news_list: list[dict]) -> None:
         """用一份"新→旧"顺序的列表初始化历史（按当前焦点筛选重建视图）。"""
-        self.all_news_history = list(news_list)
+        self.all_news_history = list(news_list)[:self.max_cards]
         self._rebuild_history()
         self.current_index = 0
         if self.news_history:
@@ -1456,6 +1483,9 @@ class MiniNewsWindow(QWidget):
             return
         self._auto_action = action
         self._auto_step()           # 按下即翻一条（覆盖单击）
+        if self._auto_action is None:
+            # _auto_step 已到最旧并触发了确认加载，连翻已被停止，不再重启定时器
+            return
         self._auto_timer.stop()
         self._initial_delay.start()
 
@@ -1474,7 +1504,11 @@ class MiniNewsWindow(QWidget):
 
     def _auto_step(self) -> None:
         if self._auto_action == "older":
-            self.show_older()
+            # 本地还有更早→本地翻；已到最旧→确认后加载更早（不在 show_older 内做，保持其纯本地语义）
+            if self.current_index < len(self.news_history) - 1:
+                self.show_older()
+            else:
+                self._request_load_older()
         elif self._auto_action == "newer":
             self.show_newer()
 
@@ -1558,20 +1592,17 @@ class MiniNewsWindow(QWidget):
         has_local_older = self.current_index < total - 1
         has_newer = self.current_index > 0
         at_last = total > 0 and not has_local_older
-        # ▲ 只做本地翻页；「更早」按钮只在翻到最后一条、且上游还有分页时可点。
-        self.btn_up.setEnabled(has_local_older)
+        # ▲ 本地有更早时正常翻页；到最旧且上游还有分页时保持可点，再点弹确认加载。
+        can_load_more = (at_last and self._has_more_older
+                         and not self._loading_older and self.current_view == 0)
+        self.btn_up.setEnabled(has_local_older or can_load_more)
+        self.btn_up.setToolTip(
+            "已到最后一条，点击加载更早快讯（需确认）" if can_load_more
+            else "上一条（更早）· 键盘 ↑ / 长按连翻"
+        )
         self.btn_down.setEnabled(has_newer)
         self.btn_latest.setEnabled(has_newer)
         self.btn_clear.setEnabled(total > 0 and not self._loading_older)
-        can_load_older = (at_last and self._has_more_older
-                          and not self._loading_older and self.current_view == 0)
-        self.btn_load_older.setEnabled(can_load_older)
-        if not self._has_more_older:
-            self.btn_load_older.setToolTip("已到最早分页")
-        elif at_last and not self._loading_older:
-            self.btn_load_older.setToolTip("已到最后一条，点击直接加载更早快讯")
-        else:
-            self.btn_load_older.setToolTip("需翻到最后一条才能加载更早")
 
         if self._loading_older:
             self.lbl_position.setText("加载中")

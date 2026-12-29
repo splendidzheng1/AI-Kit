@@ -529,7 +529,10 @@ class MainWindow(QMainWindow):
 
         if bool(new_config.focus_only) != self.focus_only:
             self.set_focus_only(new_config.focus_only, save=False)
+        if len(self.all_news_history) > self.max_cards:
+            self.all_news_history = self.all_news_history[:self.max_cards]
         self.news_list.trim_to(self.max_cards)
+        self.mini_window.set_max_cards(self.max_cards)
         self.fetcher_thread.fetch_interval = new_config.fetch_interval
         self.price_fetcher_thread.set_interval(new_config.price_interval)
 
