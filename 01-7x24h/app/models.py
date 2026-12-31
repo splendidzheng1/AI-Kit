@@ -28,12 +28,13 @@ log = logging.getLogger(__name__)
 
 # ── 价格盯盘品种 ────────────────────────────────────────────────────── #
 # category 决定新浪 hq 接口的字段布局（各品种字段位置不同）：
-#   futures  外盘期货   fields[0]=现价  fields[7]=昨收  fields[13]=名称
+#   futures  外盘期货/伦敦金现货  fields[0]=现价  fields[7]=昨收  fields[13]=名称
 #   s_index  上交所指数 fields[1]=现价  fields[3]=涨跌幅
 #   global   海外指数   同上
 #   fx       外汇       fields[1]=现价  fields[9]=名称（无涨跌幅，由历史首点自算）
 INSTRUMENTS = [
-    {"code": "hf_GC",      "name": "COMEX黄金", "category": "futures", "decimals": 2},
+    # 伦敦金现货 hf_XAU（接口原名「伦敦金（现货黄金）」，美元/盎司，沿用 futures 布局）
+    {"code": "hf_XAU",     "name": "伦敦金",    "category": "futures", "decimals": 2},
     {"code": "hf_CL",      "name": "WTI原油",   "category": "futures", "decimals": 2},
     {"code": "s_sh000001", "name": "上证指数",   "category": "s_index", "decimals": 2},
     {"code": "s_sz399001", "name": "深证成指",   "category": "s_index", "decimals": 2},

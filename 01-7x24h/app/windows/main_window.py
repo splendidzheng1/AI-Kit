@@ -501,7 +501,8 @@ class MainWindow(QMainWindow):
         self.mini_window.show()
 
     def exit_mini_mode(self) -> None:
-        if not self.mini_mode_active:
+        # 迷你窗仍可见时一律允许收起，避免因模式标志不同步而卡在迷你窗
+        if not self.mini_mode_active and not self.mini_window.isVisible():
             return
         self.mini_mode_active = False
         self.mini_window.hide()

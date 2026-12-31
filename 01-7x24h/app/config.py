@@ -85,8 +85,12 @@ def _sanitize_order(raw, default: list[str]) -> list[str]:
     known = {inst["code"] for inst in INSTRUMENTS}
     seen: set[str] = set()
     order: list[str] = []
+    # 品种替换兼容：旧配置里的 COMEX 黄金期货 hf_GC 原位替换为伦敦金现货 hf_XAU，
+    # 避免黄金卡片被挪到末尾。
+    replaced = {"hf_GC": "hf_XAU"}
     for code in str(raw).split(","):
         code = code.strip()
+        code = replaced.get(code, code)
         if not code or code in seen:
             continue
         if code not in known:

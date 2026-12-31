@@ -12,7 +12,7 @@ from __future__ import annotations
 import time
 from datetime import datetime
 
-from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer
+from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (QColor, QCursor, QFont, QLinearGradient, QPainter,
                          QPainterPath, QPen)
 from PyQt6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
@@ -33,6 +33,8 @@ def _fmt_time(ts) -> str:
 
 class PriceDetailChart(QWidget):
     """详细折线图：价格轴 + 时间轴 + 基线 + 悬停十字线；滚轮缩放、按住左右平移。"""
+
+    hover_changed = pyqtSignal()
 
     # 单屏展示点数与缩放上下限；滚轮缩小可见点数即放大，放大后即可拖动平移
     DEFAULT_VISIBLE_POINTS = 60
@@ -120,6 +122,23 @@ class PriceDetailChart(QWidget):
             max_start, anchor_idx - ratio * max(1, count - 1)))
         self._follow_latest = self._pan_offset >= max_start - 0.5
         self.update()
+        if self._hover_x is not None:
+            self.hover_changed.emit()
+
+    def hovered_point(self) -> tuple | None:
+        """当前十字线命中的 ``(ts, price, change)``；不在绘图区或未悬停时返回 None。"""
+        if self._hover_x is None or self._panning:
+            return None
+        _, history = self._visible_slice()
+        if len(history) < 2:
+            return None
+        w = self.width()
+        plot_w = w - PAD_L - PAD_R
+        if plot_w <= 0 or not (PAD_L <= self._hover_x <= w - PAD_R):
+            return None
+        ratio = (self._hover_x - PAD_L) / plot_w
+        idx = max(0, min(len(history) - 1, round(ratio * (len(history) - 1))))
+        return history[idx]
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -129,6 +148,7 @@ class PriceDetailChart(QWidget):
             self._hover_x = None
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             self.update()
+            self.hover_changed.emit()
             event.accept()
             return
         super().mousePressEvent(event)
@@ -147,6 +167,7 @@ class PriceDetailChart(QWidget):
             return
         self._hover_x = event.position().toPoint().x()
         self.update()
+        self.hover_changed.emit()
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
@@ -154,6 +175,7 @@ class PriceDetailChart(QWidget):
             self._panning = False
             self.setCursor(Qt.CursorShape.OpenHandCursor)
             self.update()
+            self.hover_changed.emit()
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -161,6 +183,7 @@ class PriceDetailChart(QWidget):
     def leaveEvent(self, event) -> None:
         self._hover_x = None
         self.update()
+        self.hover_changed.emit()
         super().leaveEvent(event)
 
     def _color(self) -> QColor:
@@ -391,6 +414,7 @@ class PriceDetailDialog(QDialog):
 
         # ③ 详细图表
         self.chart = PriceDetailChart(card, root)
+        self.chart.hover_changed.connect(self._update_header)
         layout.addWidget(self.chart, 1)
 
         self._refresh_timer = QTimer(self)
@@ -430,15 +454,18 @@ class PriceDetailDialog(QDialog):
             return
         super().keyPressEvent(event)
 
-    def refresh(self) -> None:
+    def _update_header(self) -> None:
+        """右上角价格/涨跌幅：悬停十字线时跟选中点位走，否则显示最新报价。"""
         decimals = self.card.inst.get("decimals", 2)
-        history = self.card.history()
-        self.lbl_title.setText(self.card.inst["name"])
-        if self.card._last_price is not None:
-            self.lbl_price.setText(f"{self.card._last_price:.{decimals}f}")
+        pt = self.chart.hovered_point()
+        if pt is not None:
+            price, change = pt[1], pt[2]
+        else:
+            price, change = self.card._last_price, self.card._last_change
+        if price is not None:
+            self.lbl_price.setText(f"{price:.{decimals}f}")
         else:
             self.lbl_price.setText("--")
-        change = self.card._last_change
         if change is None:
             self.lbl_change.setText("--")
             self.lbl_change.setStyleSheet(f"color: {theme.FLAT};")
@@ -446,6 +473,13 @@ class PriceDetailDialog(QDialog):
             sign = "+" if change > 0 else ""
             self.lbl_change.setText(f"{sign}{change:.2f}%")
             self.lbl_change.setStyleSheet(f"color: {theme.price_color(change)};")
+
+    def refresh(self) -> None:
+        decimals = self.card.inst.get("decimals", 2)
+        history = self.card.history()
+        self.lbl_title.setText(self.card.inst["name"])
+        self.chart.refresh()
+        self._update_header()
 
         if history:
             prices = [p for _, p, _ in history]
@@ -459,7 +493,6 @@ class PriceDetailDialog(QDialog):
             f"最高 {high:.{decimals}f}   最低 {low:.{decimals}f}   "
             f"采样 {len(history)} 点   最后更新 {last_str}   [{state}]"
         )
-        self.chart.refresh()
 
     def closeEvent(self, event) -> None:
         self._refresh_timer.stop()

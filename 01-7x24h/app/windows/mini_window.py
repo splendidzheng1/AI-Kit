@@ -276,7 +276,14 @@ class MiniTicker(QWidget):
                     else self.body_edit.toPlainText())
         text = (text or "").replace("\u2029", "\n")
         if text:
-            QApplication.clipboard().setText(text)
+            # Windows 剪贴板偶发被其他程序短暂占用，setText 会静默失败；重试几次
+            cb = QApplication.clipboard()
+            for _ in range(5):
+                cb.setText(text)
+                if cb.text() == text:
+                    break
+                QApplication.processEvents()
+                time.sleep(0.02)
         return text
 
     def body_view_size(self) -> tuple[int, int]:
@@ -819,6 +826,23 @@ class MiniNewsWindow(QWidget):
                 w = w.parentWidget()
         return False
 
+    def _over_price_scrollbar(self, gp: QPoint) -> bool:
+        """光标是否落在实盘横向滚动条及其上下容差带内。
+
+        滚动条本身只有 8px 高，手滑偏出 2~3px 就会落到滚动区背景上；
+        把上下各 4px 纳入保护区，按这里一律只做滚动，绝不拖窗。
+        """
+        ps = getattr(self, "price_scroll", None)
+        pf = getattr(self, "price_frame", None)
+        if ps is None or pf is None or not pf.isVisible():
+            return False
+        bar = ps.horizontalScrollBar()
+        if bar is None or not bar.isVisible():
+            return False
+        tl = bar.mapToGlobal(QPoint(0, 0))
+        return (tl.x() - 2 <= gp.x() <= tl.x() + bar.width() + 2
+                and tl.y() - 4 <= gp.y() <= tl.y() + bar.height() + 4)
+
     def _is_spark_source(self, obj) -> bool:
         """obj 是否是迷你折线图（点击它要打开详细图表，不能当拖窗处理）。
 
@@ -956,9 +980,16 @@ class MiniNewsWindow(QWidget):
             return
         if self._lp_press_global is None:
             if not self._lp_cancelled and self.frameGeometry().contains(gp):
+                if self._over_price_scrollbar(gp):
+                    # 起点在横向滚动条（含上下容差带）→ 本次按下作废到松开为止，
+                    # 防止拖窄滚动条时手滑偏出几像素就被当成新起点拖窗。
+                    self._lp_cancelled = True
+                    return
                 src = QApplication.widgetAt(gp)
                 if not self._is_drag_source(src):
-                    # 光标下的控件不属于本迷你窗（例如详情浮层/其他顶层窗）
+                    # 光标下的控件是滚动条、详情浮层或其他顶层窗：
+                    # 同样作废本次按下，直到松开左键才允许重新判定拖窗。
+                    self._lp_cancelled = True
                     return
                 if (self._nearest_button(src) is not None
                         or self._is_spark_source(src)
@@ -974,6 +1005,11 @@ class MiniNewsWindow(QWidget):
         # 停掉 _lp_timer，统一按全局光标位置判定长按与拖动。
         self._lp_native = True
         self._lp_timer.stop()
+        if self._over_price_scrollbar(self._lp_press_global):
+            # 按下起点其实在滚动条保护区（例如 Qt 先把候选建在了相邻空白上）
+            self._end_long_press()
+            self._lp_cancelled = True
+            return
         delta = gp - self._lp_press_global
         if delta.manhattanLength() > LONG_PRESS_MOVE_SLOP:
             if self._is_on_text(self._lp_source, self._lp_press_global):
@@ -988,6 +1024,12 @@ class MiniNewsWindow(QWidget):
             self.move(self._lp_press_win + delta)
 
     def eventFilter(self, obj, event):
+        # 空态提示本身可直接点击返回正常模式（不必非得等右键菜单）
+        if (obj is self.empty_label
+                and event.type() == QEvent.Type.MouseButtonPress
+                and event.button() == Qt.MouseButton.LeftButton):
+            QTimer.singleShot(0, self.return_to_normal_mode.emit)
+            return True
         # 正文框拿到焦点时的 Ctrl+A / Ctrl+C 也走我们自己的逻辑：
         # 有选区复制选区，**没选区直接复制全文**（QTextEdit 默认没选区就什么都不复制）。
         if obj is not None and self.current_card is not None \
@@ -1008,6 +1050,10 @@ class MiniNewsWindow(QWidget):
         et = event.type()
         if et == QEvent.Type.MouseButtonPress:
             if event.button() == Qt.MouseButton.LeftButton:
+                if self._over_price_scrollbar(event.globalPosition().toPoint()):
+                    self._end_long_press()
+                    self._lp_cancelled = True
+                    return False
                 if (self._nearest_button(obj) is not None
                         or self._is_spark_source(obj)
                         or (self._is_text_select_source(obj)
@@ -1114,7 +1160,10 @@ class MiniNewsWindow(QWidget):
         action_watch.triggered.connect(self.toggle_view)
 
         action_return = menu.addAction("正常模式")
-        action_return.triggered.connect(self.return_to_normal_mode.emit)
+        # 右键菜单是模态弹窗：等它关闭后再隐藏作为菜单父窗的迷你窗、显示主窗，
+        # 否则 Windows 上同步 hide 父窗容易让本次动作被菜单事件循环吞掉。
+        action_return.triggered.connect(
+            lambda: QTimer.singleShot(0, self.return_to_normal_mode.emit))
 
         menu.addSeparator()
         action_close = menu.addAction("隐藏悬浮窗")
@@ -1385,9 +1434,10 @@ class MiniNewsWindow(QWidget):
     def _show_empty_placeholder(self) -> None:
         if self.empty_label is not None:
             return
-        self.empty_label = QLabel("暂无快讯 · 右键菜单可返回正常模式")
+        self.empty_label = QLabel("暂无快讯 · 点击此处或右键返回正常模式")
         self.empty_label.setObjectName("EmptyHint")
         self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_label.setCursor(Qt.CursorShape.PointingHandCursor)
         self.card_layout.addWidget(self.empty_label)
 
     def update_news(self, news_data: dict) -> None:

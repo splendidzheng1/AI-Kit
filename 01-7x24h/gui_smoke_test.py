@@ -37,8 +37,8 @@ import app.net as net_mod  # noqa: E402
 import app.workers as workers_mod  # noqa: E402
 import xinlang_news_fetcher as mod  # noqa: E402
 from app import icons, theme  # noqa: E402
-from app.models import (FeedParseError, INSTRUMENTS, normalize_news,  # noqa: E402
-                        parse_feed, parse_hq)
+from app.models import (INST_BY_CODE, FeedParseError, INSTRUMENTS,  # noqa: E402
+                        normalize_news, parse_feed, parse_hq)
 from app.net import NetworkError  # noqa: E402
 from app.widgets.news_card import NewsCard, measure_card_height  # noqa: E402
 from app.widgets.virtual_list import VirtualNewsList  # noqa: E402
@@ -301,9 +301,9 @@ try:
         'var hq_str_s_sh000001="上证指数,3573.3693,-29.6881,-0.82,3289311,49448800";\n'
         # global: 同 s_index
         'var hq_str_int_nikkei="日经指数,44946.64,-408.35,-0.90";\n'
-        # futures: [0]现价 [7]昨收 [13]名称
-        'var hq_str_hf_GC="3605.236,,3605.700,3606.100,3626.800,3596.500,'
-        '14:23:12,3607.300,3616.100,0,2,1,2026-12-23,纽约黄金,0";\n'
+        # futures / 伦敦金现货 hf_XAU: [0]现价 [7]昨收 [13]名称
+        'var hq_str_hf_XAU="3559.48,3543.092,3559.48,3559.68,3572.87,3531.07,'
+        '15:52:00,3543.09,3546.57,0,0,0,2026-12-30,伦敦金（现货黄金）";\n'
         # fx: [1]现价 [9]名称
         'var hq_str_fx_susdcny="14:22:02,6.7083000000,6.7085000000,6.7079000000,'
         '57.0000000000,6.7069000000,6.7095000000,6.7038000000,6.7084000000,'
@@ -326,14 +326,17 @@ try:
     check("global 现价取 [1]", parsed["int_nikkei"]["price"] == 44946.64)
     check("global 涨跌幅取 [3]", parsed["int_nikkei"]["change_pct"] == -0.90)
 
-    check("futures 现价取 [0]", parsed["hf_GC"]["price"] == 3605.236,
-          f"got {parsed['hf_GC']['price']}")
-    check("futures 名称取 [13]", parsed["hf_GC"]["name"] == "纽约黄金",
-          f"got {parsed['hf_GC']['name']}")
-    expected = (3605.236 - 3607.300) / 3607.300 * 100
+    check("futures 现价取 [0]", parsed["hf_XAU"]["price"] == 3559.48,
+          f"got {parsed['hf_XAU']['price']}")
+    check("futures 名称取 [13]", parsed["hf_XAU"]["name"] == "伦敦金（现货黄金）",
+          f"got {parsed['hf_XAU']['name']}")
+    expected = (3559.48 - 3543.09) / 3543.09 * 100
     check("futures 涨跌幅由昨收 [7] 自算",
-          abs(parsed["hf_GC"]["change_pct"] - expected) < 1e-6,
-          f"got {parsed['hf_GC']['change_pct']}, 期望 {expected}")
+          abs(parsed["hf_XAU"]["change_pct"] - expected) < 1e-6,
+          f"got {parsed['hf_XAU']['change_pct']}, 期望 {expected}")
+    check("首项品种为伦敦金现货且COMEX黄金已替换",
+          INSTRUMENTS[0]["code"] == "hf_XAU" and INSTRUMENTS[0]["name"] == "伦敦金"
+          and "hf_GC" not in parsed and "hf_GC" not in INST_BY_CODE)
 
     check("fx 现价取 [1]", parsed["fx_susdcny"]["price"] == 6.7083,
           f"got {parsed['fx_susdcny']['price']}")
@@ -342,8 +345,8 @@ try:
     check("fx 无涨跌幅字段", parsed["fx_susdcny"]["change_pct"] is None)
 
     check("0 报价视为无报价",
-          parse_hq('var hq_str_hf_GC="0,0,0,0,0,0,0,0,0,0,0,0,0,0,X";')
-          .get("hf_GC", {}).get("price") is None)
+          parse_hq('var hq_str_hf_XAU="0,0,0,0,0,0,0,0,0,0,0,0,0,0,X";')
+          .get("hf_XAU", {}).get("price") is None)
     check("带时间戳", all("timestamp" in v for v in parsed.values()))
 except Exception as exc:
     check("行情解析", False, str(exc))
@@ -362,15 +365,22 @@ try:
         s.setValue("fetch_interval", -5)
         s.setValue("mini_opacity", 9.9)
         s.setValue("price_node_count", 99999)
-        s.setValue("price_card_order", "hf_GC,hf_GC,__nope__,hf_CL")
+        s.setValue("price_card_order", "hf_XAU,hf_XAU,__nope__,hf_CL")
         s.sync()
         cfg = config_mod.AppConfig.load()
         check("非数字回退默认值", cfg.max_cards == 1000, f"got {cfg.max_cards}")
         check("负值夹到下界", cfg.fetch_interval == 10, f"got {cfg.fetch_interval}")
         check("超界浮点夹到上界", cfg.mini_opacity == 1.0, f"got {cfg.mini_opacity}")
         check("超大值夹到上界", cfg.price_node_count == 200, f"got {cfg.price_node_count}")
-        check("顺序去重", cfg.price_card_order.count("hf_GC") == 1)
+        check("顺序去重", cfg.price_card_order.count("hf_XAU") == 1)
         check("未知品种被剔除", "__nope__" not in cfg.price_card_order)
+        # 旧配置里的 hf_GC 原位迁移为 hf_XAU，保持在第 1 位
+        s.setValue("price_card_order", "hf_GC,hf_CL,hf_CAD")
+        s.sync()
+        migrated_order = config_mod.AppConfig.load().price_card_order
+        check("旧hf_GC顺序原位迁移为hf_XAU",
+              migrated_order[0] == "hf_XAU" and migrated_order[1] == "hf_CL"
+              and "hf_GC" not in migrated_order, f"got {migrated_order}")
         check("缺失品种被补齐", len(cfg.price_card_order) == len(INSTRUMENTS),
               f"got {len(cfg.price_card_order)}")
         check("focus_only 默认 True", cfg.focus_only is True)
@@ -1254,6 +1264,40 @@ try:
         _ms["down"] = False
         mini._poll_native_drag()
         check("原生轮询在松开后结束拖动", mini._lp_dragging is False)
+
+        # 实盘横向滚动条（8px 窄条）：按住滚条再手滑偏出，绝不触发窗口拖动
+        _saved_view = mini.current_view
+        try:
+            mini.current_view = 1
+            mini.stacked.setCurrentIndex(1)
+            mini.show()
+            mini.move(200, 200)
+            app.processEvents()
+            _sb = mini.price_scroll.horizontalScrollBar()
+            _sb_tl = _sb.mapToGlobal(QPoint(0, 0))
+            _press = QPoint(_sb_tl.x() + 40, _sb_tl.y() - 2)  # 滚条上沿外 2px 保护区
+            check("滚条保护区覆盖窄条上沿外2px", mini._over_price_scrollbar(_press))
+            _ms["pos"] = QPoint(_press)
+            _ms["down"] = True
+            mini._poll_native_drag()
+            check("按在滚动条保护区不建立拖窗候选",
+                  mini._lp_press_global is None and mini._lp_cancelled is True)
+            _ms["pos"] = _press + QPoint(60, -10)  # 手滑偏到滚动区背景上
+            mini._lp_started_at = _time.monotonic() - 0.4
+            mini._poll_native_drag()
+            mini._poll_native_drag()
+            check("滚条手滑偏出后拖动不移动窗口",
+                  mini._lp_dragging is False and mini.pos() == QPoint(200, 200),
+                  f"got pos={mini.pos()}")
+            _ms["down"] = False
+            mini._poll_native_drag()
+            check("滚条按下松开后取消标记复位", mini._lp_cancelled is False)
+        finally:
+            mini._end_long_press()
+            mini.current_view = _saved_view
+            mini.stacked.setCurrentIndex(_saved_view)
+            mini.move(200, 200)
+            app.processEvents()
     finally:
         mini_mod.ctypes.windll.user32.GetAsyncKeyState = _orig_async
         mini_mod.QCursor.pos = _orig_cursor
@@ -1648,6 +1692,40 @@ try:
         check("滚轮向下缩小图表（可见点数恢复）",
               dialog.chart._visible_points == _points_before,
               f"{dialog.chart._visible_points} vs {_points_before}")
+
+        # 十字线滑动时右上角价格与涨跌幅跟随选中点位，移出绘图区恢复最新价
+        from PyQt6.QtGui import QMouseEvent as _QMouseEvent
+        from app.windows.price_detail_dialog import PAD_L, PAD_R as _PAD_R
+        _dec = dialog.card.inst.get("decimals", 2)
+        _ch = dialog.chart
+        _pw = _ch.width() - PAD_L - _PAD_R
+
+        def _hover_at(x: int) -> None:
+            ev = _QMouseEvent(QEvent.Type.MouseMove, QPointF(x, 60),
+                              QPointF(_ch.mapToGlobal(QPoint(x, 60))),
+                              Qt.MouseButton.NoButton, Qt.MouseButton.NoButton,
+                              Qt.KeyboardModifier.NoModifier)
+            QApplication.sendEvent(_ch, ev)
+
+        for _frac in (0.2, 0.65):
+            _hx = int(PAD_L + _pw * _frac)
+            _hover_at(_hx)
+            app.processEvents()
+            _pt = _ch.hovered_point()
+            check(f"悬停点非空(frac={_frac})", _pt is not None)
+            if _pt is not None:
+                _exp_chg = (f"{_pt[2]:+.{2}f}%" if _pt[2] and _pt[2] > 0
+                            else (f"{_pt[2]:.2f}%" if _pt[2] is not None else "--"))
+                check(f"右上角价格/涨跌幅跟随悬停点(frac={_frac})",
+                      dialog.lbl_price.text() == f"{_pt[1]:.{_dec}f}"
+                      and dialog.lbl_change.text() == _exp_chg,
+                      f"got {dialog.lbl_price.text()} {dialog.lbl_change.text()} "
+                      f"expect {_pt[1]:.{_dec}f} {_exp_chg}")
+        # 移出绘图区左边界（仍在图表控件内）恢复最新价
+        _hover_at(2)
+        app.processEvents()
+        check("十字线离开绘图区后恢复最新价",
+              dialog.lbl_price.text() == f"{dialog.card._last_price:.{_dec}f}")
 
         # 真实场景回归：只有 28 个采样点时，默认一屏放得下，缩放后仍可拖动平移
         short_code = INSTRUMENTS[1]["code"]
@@ -2372,6 +2450,52 @@ try:
 finally:
     FakeNewsClient.shared_pages = {}
     FakeNewsClient.shared_page_infos = {}
+
+# ── 15e. 迷你窗空态返回正常模式 ────────────────────────────────────── #
+section("[15e] 迷你窗空态：点击提示 / 右键菜单均可返回正常模式")
+try:
+    from PyQt6.QtCore import QPointF as _QPointF
+    from PyQt6.QtGui import QMouseEvent as _QMouseEvent
+
+    mw.enter_mini_mode()
+    mw.clear_all_news(confirm=False)
+    app.processEvents()
+    mm2 = mw.mini_window
+    check("空态提示含点击返回入口",
+          mm2.empty_label is not None and "点击" in mm2.empty_label.text()
+          and "正常模式" in mm2.empty_label.text())
+    _ev = _QMouseEvent(QEvent.Type.MouseButtonPress, _QPointF(5, 5),
+                       _QPointF(mm2.empty_label.mapToGlobal(QPoint(5, 5))),
+                       Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+                       Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(mm2.empty_label, _ev)
+    app.processEvents()
+    check("点击空态提示返回正常模式",
+          not mw.mini_mode_active and not mm2.isVisible() and mw.isVisible(),
+          f"active={mw.mini_mode_active} mini={mm2.isVisible()} main={mw.isVisible()}")
+
+    mw.enter_mini_mode()
+    mw.clear_all_news(confirm=False)
+    app.processEvents()
+    _menu = mm2._build_news_menu()
+    _act = [a for a in _menu.actions() if a.text() == "正常模式"][0]
+    _act.trigger()
+    app.processEvents()
+    check("空态右键菜单「正常模式」返回成功",
+          not mw.mini_mode_active and not mm2.isVisible() and mw.isVisible(),
+          f"active={mw.mini_mode_active} mini={mm2.isVisible()} main={mw.isVisible()}")
+
+    # 模式标志与可见状态不同步时，也不该卡在迷你窗
+    mw.enter_mini_mode()
+    mw.mini_mode_active = False
+    app.processEvents()
+    mw.exit_mini_mode()
+    app.processEvents()
+    check("标志不同步时仍能从可见迷你窗返回",
+          not mm2.isVisible() and mw.isVisible())
+except Exception as exc:
+    check("迷你窗空态返回正常模式", False, str(exc))
+    traceback.print_exc()
 
 # ── 16. 网络层错误分类 ─────────────────────────────────────────────── #
 section("[16] 网络层：错误分类与重试配置")
