@@ -33,6 +33,7 @@ a = Analysis(
         'app.widgets.news_card',
         'app.widgets.price_card',
         'app.widgets.scroll',
+        'app.widgets.tag_filter_bar',
         'app.widgets.titlebar',
         'app.widgets.virtual_list',
         'app.windows',

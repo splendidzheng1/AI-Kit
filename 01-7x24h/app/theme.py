@@ -362,6 +362,36 @@ def build_global_qss() -> str:
         background-color: {BG_ELEVATED_HOVER};
     }}
 
+    /* ── 正常模式顶部标签多选筛选条 ───────────────────────────── */
+    #TagFilterBar {{
+        background-color: {BG_CARD};
+        border-bottom: 1px solid {BORDER_SUBTLE};
+    }}
+    #TagFilterAll, #TagFilterChip {{
+        background-color: transparent;
+        color: {TEXT_SECONDARY};
+        border: 1px solid {BORDER_SUBTLE};
+        border-radius: 13px;
+        padding: 5px 14px;
+        min-height: 20px;
+        font-size: {FS_BODY}px;
+    }}
+    #TagFilterAll:hover, #TagFilterChip:hover {{
+        background-color: {BG_ELEVATED_HOVER};
+        color: {TEXT_PRIMARY};
+        border-color: {BORDER_STRONG};
+    }}
+    #TagFilterAll:checked, #TagFilterChip:checked {{
+        background-color: {ACCENT_DIM};
+        color: {TEXT_PRIMARY};
+        border-color: {ACCENT};
+        font-weight: 600;
+    }}
+    #TagFilterChip[focusTag="true"]:unchecked {{
+        border-color: {WARN};
+        color: {WARN};
+    }}
+
     /* ── 新闻卡片 ─────────────────────────────────────────────── */
     {card_qss("NewsCard")}
     /* 未读：左侧一条强调色竖线，扫一眼就能定位"哪些还没看" */
@@ -561,7 +591,7 @@ def build_global_qss() -> str:
     QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
         background: transparent;
     }}
-    #ScrollArea, #NewsViewport, #PriceViewport {{
+    #ScrollArea, #NewsViewport, #PriceViewport, #TagFilterScroll, #TagFilterViewport {{
         background-color: transparent;
         border: none;
     }}

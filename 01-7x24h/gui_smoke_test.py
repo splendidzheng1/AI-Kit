@@ -2497,6 +2497,172 @@ except Exception as exc:
     check("迷你窗空态返回正常模式", False, str(exc))
     traceback.print_exc()
 
+# ── 15f. 正常模式顶部标签多选筛选 ──────────────────────────────────── #
+section("[15f] 正常模式卡片顶部标签多选筛选")
+try:
+    mw.clear_all_news(confirm=False)
+    mw.set_focus_only(False, save=False)
+    app.processEvents()
+    bar = mw.tag_filter_bar
+    check("空态时标签条隐藏", not bar.isVisible() and bar.tags() == [])
+
+    tagged = []
+    for idx, tags, focus in [
+        (1, ["公司"], False),
+        (2, ["国际"], False),
+        (3, ["公司", "宏观"], True),
+        (4, ["市场"], False),
+        (5, ["国际", "宏观"], True),
+        (6, ["焦点", "公司"], True),
+    ]:
+        tagged.append(dict(make_news(idx), tags=tags, is_focus=focus))
+    mw.add_news(tagged)
+    app.processEvents()
+
+    check("有标签时筛选条显示在列表上方（按频次降序）",
+          bar.isVisible() and bar.tags() == ["公司", "国际", "宏观", "焦点", "市场"]
+          and bar.geometry().bottom() <= mw.news_list.geometry().top(),
+          f"tags={bar.tags()} bar={bar.geometry()} list={mw.news_list.geometry()}")
+    check("胶囊展示对应标签数量且按数量降序",
+          bar.counts() == {"公司": 3, "国际": 2, "宏观": 2, "焦点": 1, "市场": 1}
+          and bar._chips["公司"].text() == "公司  3"
+          and bar._chips["市场"].text() == "市场  1"
+          and [bar.counts()[t] for t in bar.tags()] == [3, 2, 2, 1, 1],
+          f"counts={bar.counts()} texts={[c.text() for c in bar._chip_order()]}")
+    check("初始「全部」选中且 6 条全展示",
+          bar.btn_all.isChecked() and bar.selected_tags() == set()
+          and mw.news_list.count() == 6,
+          f"count={mw.news_list.count()}")
+    _chips = bar._chip_order()
+    _hbar = bar.scroll.horizontalScrollBar()
+    check("胶囊更大且单行排布",
+          min(c.height() for c in _chips) >= 26
+          and len({c.geometry().top() for c in _chips}) == 1
+          and _hbar.isVisible(),
+          f"heights={[c.height() for c in _chips]} tops={[c.geometry().top() for c in _chips]} "
+          f"hbar={_hbar.isVisible()}")
+    # 标签较多时单行横向滚动（不换行、不撑高窗口）
+    _many = [(f"标签{i:02d}", 20 - i) for i in range(1, 13)]
+    _height_before = bar.height()
+    bar.set_available_tags(_many)
+    app.processEvents()
+    check("标签超出宽度时单行横向滚动且不增高",
+          _hbar.maximum() > 0 and bar.height() == _height_before,
+          f"max={_hbar.maximum()} h={bar.height()} before={_height_before}")
+    _hbar.setValue(40)
+    app.processEvents()
+    check("横向滚动条可左右移动浏览更多标签", _hbar.value() == 40,
+          f"val={_hbar.value()}")
+    _hbar.setValue(0)
+    from PyQt6.QtGui import QWheelEvent as _QWheelEvent
+    _wev = _QWheelEvent(QPointF(10, 10),
+                        QPointF(bar.scroll.viewport().mapToGlobal(QPoint(10, 10))),
+                        QPoint(0, 0), QPoint(0, -120),
+                        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                        Qt.ScrollPhase.NoScrollPhase, False)
+    QApplication.sendEvent(bar.scroll.viewport(), _wev)
+    app.processEvents()
+    check("鼠标滚轮映射为标签条左右滚动", _hbar.value() > 0, f"val={_hbar.value()}")
+    mw._sync_tag_bar()
+    app.processEvents()
+
+    # 单选
+    QTest.mouseClick(bar._chips["公司"], Qt.MouseButton.LeftButton)
+    app.processEvents()
+    check("单选「公司」仅显示命中 3 条",
+          bar.selected_tags() == {"公司"}
+          and mw.news_list.count() == 3
+          and {n["id"] for n in mw.news_list.items()} == {"n1", "n3", "n6"},
+          f"ids={[n['id'] for n in mw.news_list.items()]}")
+
+    # 多选并集
+    QTest.mouseClick(bar._chips["国际"], Qt.MouseButton.LeftButton)
+    app.processEvents()
+    check("再选「国际」按并集显示 5 条",
+          bar.selected_tags() == {"公司", "国际"}
+          and mw.news_list.count() == 5
+          and {n["id"] for n in mw.news_list.items()} == {"n1", "n2", "n3", "n5", "n6"},
+          f"ids={[n['id'] for n in mw.news_list.items()]}")
+
+    # 「全部」清空
+    QTest.mouseClick(bar.btn_all, Qt.MouseButton.LeftButton)
+    app.processEvents()
+    check("点「全部」清空选中并恢复 6 条",
+          bar.selected_tags() == set() and bar.btn_all.isChecked()
+          and mw.news_list.count() == 6)
+
+    # 与仅焦点叠加
+    mw.set_focus_only(True, save=False)
+    QTest.mouseClick(bar._chips["公司"], Qt.MouseButton.LeftButton)
+    app.processEvents()
+    check("标签筛选与仅焦点叠加（仅焦点∩公司 = 2 条）",
+          mw.news_list.count() == 2
+          and {n["id"] for n in mw.news_list.items()} == {"n3", "n6"},
+          f"ids={[n['id'] for n in mw.news_list.items()]}")
+    QTest.mouseClick(bar._chips["国际"], Qt.MouseButton.LeftButton)
+    app.processEvents()
+    check("仅焦点下多选并集（公司∪国际 = 3 条焦点）",
+          mw.news_list.count() == 3
+          and {n["id"] for n in mw.news_list.items()} == {"n3", "n5", "n6"})
+    mw.set_focus_only(False, save=False)
+    bar.set_selected_tags(["公司"])
+    app.processEvents()
+
+    # 新快讯动态补充标签并按当前筛选过滤
+    mw.add_news([
+        dict(make_news(7), tags=["能源"], is_focus=False),
+        dict(make_news(8), tags=["公司", "能源"], is_focus=False),
+    ])
+    app.processEvents()
+    check("新标签动态出现在筛选条中且数量实时更新",
+          "能源" in bar.tags() and len(mw.all_news_history) == 8
+          and bar.counts()["公司"] == 4 and bar.counts()["能源"] == 2
+          and bar._chips["公司"].text() == "公司  4"
+          and [bar.counts()[t] for t in bar.tags()] == sorted(
+              bar.counts().values(), reverse=True),
+          f"tags={bar.tags()} counts={bar.counts()}")
+    check("新快讯按当前标签筛选进入主列表",
+          mw.news_list.count() == 4 and "n8" in {n["id"] for n in mw.news_list.items()}
+          and "n7" not in {n["id"] for n in mw.news_list.items()},
+          f"ids={[n['id'] for n in mw.news_list.items()]}")
+
+    # 加载更早追加同样遵守标签筛选
+    older = [
+        dict(make_news(91), id="o91", time="2026-12-22 09:00:00",
+             tags=["市场"], is_focus=False),
+        dict(make_news(92), id="o92", time="2026-12-22 08:00:00",
+             tags=["公司"], is_focus=False),
+    ]
+    mw._on_older_loaded(2, older, {"total_page": 2}, mw._data_gen)
+    app.processEvents()
+    check("加载更早仅追加命中当前标签的条目",
+          mw.news_list.count() == 5 and "o92" in {n["id"] for n in mw.news_list.items()}
+          and "o91" not in {n["id"] for n in mw.news_list.items()},
+          f"ids={[n['id'] for n in mw.news_list.items()]}")
+
+    # 无命中空态提示引导清除筛选（仅焦点 + 「市场」无命中）
+    mw.set_focus_only(True, save=False)
+    bar.set_selected_tags(["市场"])
+    app.processEvents()
+    check("所选标签下无匹配时给出清空引导",
+          mw.news_list.count() == 0
+          and "全部" in mw.news_list._empty_label.text(),
+          mw.news_list._empty_label.text())
+    mw.set_focus_only(False, save=False)
+    bar.clear_selection()
+    app.processEvents()
+    check("清空选择后恢复全量展示", mw.news_list.count() == 10,
+          f"count={mw.news_list.count()}")
+
+    # 清空新闻时标签条同步收起
+    mw.clear_all_news(confirm=False)
+    app.processEvents()
+    check("清空新闻后标签条同步隐藏且无残留选中",
+          not bar.isVisible() and bar.tags() == [] and bar.selected_tags() == set())
+except Exception as exc:
+    check("正常模式标签多选筛选", False, str(exc))
+    traceback.print_exc()
+
 # ── 16. 网络层错误分类 ─────────────────────────────────────────────── #
 section("[16] 网络层：错误分类与重试配置")
 try:

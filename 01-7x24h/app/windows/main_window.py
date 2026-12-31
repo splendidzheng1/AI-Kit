@@ -1,6 +1,6 @@
 """主窗口。
 
-结构（自上而下）：标题栏 → 搜索条（可折叠）→ 虚拟新闻列表 → 「加载更早」条 → 状态栏。
+结构（自上而下）：标题栏 → 搜索条（可折叠）→ 标签多选筛选条 → 虚拟新闻列表 → 「加载更早」条 → 状态栏。
 
 相比旧实现的关键变化：
 
@@ -33,6 +33,7 @@ from .. import icons, models, theme
 from ..config import APP_NAME, ORG_NAME, AppConfig
 from ..net import DEFAULT_PAGE_SIZE
 from ..widgets.buttons import IconButton, TextButton
+from ..widgets.tag_filter_bar import TagFilterBar
 from ..widgets.titlebar import StatusBar, TitleBar
 from ..widgets.virtual_list import VirtualNewsList
 from ..workers import OlderNewsLoaderThread, NewsFetcherThread, PriceFetcherThread
@@ -203,6 +204,11 @@ class MainWindow(QMainWindow):
         search_layout.addWidget(self.btn_search)
 
         main_layout.addWidget(self.search_widget)
+
+        # 标签多选筛选条（卡片列表最顶上）：标签来自已加载快讯，可多选并集筛选
+        self.tag_filter_bar = TagFilterBar()
+        self.tag_filter_bar.selection_changed.connect(self._on_tag_filter_changed)
+        main_layout.addWidget(self.tag_filter_bar)
 
         # 虚拟新闻列表
         self.news_list = VirtualNewsList()
@@ -660,11 +666,10 @@ class MainWindow(QMainWindow):
         if len(self.all_news_history) > self.max_cards:
             self.all_news_history = self.all_news_history[:self.max_cards]
 
+        self._sync_tag_bar()
+
         # fresh 与 items 一样按「旧→新」排列，直接交给 insert_at_top 反转
-        visible_fresh = [
-            n for n in fresh
-            if (not self.focus_only) or bool(n.get("is_focus"))
-        ]
+        visible_fresh = [n for n in fresh if self._matches_filters(n)]
         if visible_fresh:
             self.news_list.insert_at_top(visible_fresh, unread=True)
             for item in visible_fresh:
@@ -678,6 +683,7 @@ class MainWindow(QMainWindow):
         self.mini_window.add_news_batch(fresh)
 
         self._refresh_counts()
+        self._show_empty_hint() if self.news_list.count() == 0 else self._clear_empty_hint()
 
         # 搜索开着时，新内容也要参与匹配；尽量不打断用户当前查看的那一条
         if self.search_widget.isVisible() and self.search_input.text():
@@ -785,13 +791,12 @@ class MainWindow(QMainWindow):
             if len(self.all_news_history) > self.max_cards:
                 self.all_news_history = self.all_news_history[:self.max_cards]
 
+        self._sync_tag_bar()
         # 只追加到主列表尾部，不标未读、不动 latest_news、不打乱滚动位置
-        visible_older = [
-            n for n in fresh_older
-            if (not self.focus_only) or bool(n.get("is_focus"))
-        ]
+        visible_older = [n for n in fresh_older if self._matches_filters(n)]
         appended = self.news_list.append_items(visible_older)
         self._refresh_counts()
+        self._show_empty_hint() if self.news_list.count() == 0 else self._clear_empty_hint()
         if self.search_widget.isVisible() and self.search_input.text():
             self.perform_search(self.search_input.text(), keep_position=True)
 
@@ -834,21 +839,63 @@ class MainWindow(QMainWindow):
         self.all_news_history.sort(key=lambda n: n.get("time", ""), reverse=True)
         if len(self.all_news_history) > self.max_cards:
             self.all_news_history = self.all_news_history[:self.max_cards]
-        visible = [n for n in fresh
-                   if (not self.focus_only) or bool(n.get("is_focus"))]
+        self._sync_tag_bar()
+        visible = [n for n in fresh if self._matches_filters(n)]
         self.news_list.append_items(visible)
         self._refresh_counts()
+        self._show_empty_hint() if self.news_list.count() == 0 else self._clear_empty_hint()
 
-    # ── 焦点筛选 ────────────────────────────────────────────────── #
+    # ── 焦点与标签筛选 ───────────────────────────────────────────── #
     def _on_card_activated(self, _index: int) -> None:
         """虚拟列表标记某条已读时，同步清掉主窗口维护的未读 ID。"""
         self._unread_ids.clear()
         self._unread_ids.update(self.news_list._unread_ids)
 
+    def _tag_counts(self) -> list[tuple[str, int]]:
+        """按出现频次降序汇总已加载快讯的 ``(标签, 数量)``（同频按首次出现顺序）。"""
+        counts: dict[str, int] = {}
+        order: list[str] = []
+        for news in self.all_news_history:
+            for raw_tag in (news.get("tags") or []):
+                tag = str(raw_tag).strip()
+                if not tag:
+                    continue
+                if tag not in counts:
+                    counts[tag] = 0
+                    order.append(tag)
+                counts[tag] += 1
+        return [(tag, counts[tag]) for tag in sorted(
+            order, key=lambda t: (-counts[t], order.index(t)))]
+
+    def _all_tags(self) -> list[str]:
+        return [tag for tag, _ in self._tag_counts()]
+
+    def _sync_tag_bar(self) -> None:
+        self.tag_filter_bar.set_available_tags(self._tag_counts())
+
+    def _matches_filters(self, news: dict) -> bool:
+        """焦点开关与标签多选（并集）的联合过滤规则。"""
+        if self.focus_only and not bool(news.get("is_focus")):
+            return False
+        selected = self.tag_filter_bar.selected_tags()
+        if selected:
+            return bool(selected.intersection(news.get("tags") or []))
+        return True
+
     def _visible_news(self) -> list[dict]:
-        if not self.focus_only:
-            return list(self.all_news_history)
-        return [n for n in self.all_news_history if bool(n.get("is_focus"))]
+        return [n for n in self.all_news_history if self._matches_filters(n)]
+
+    def _on_tag_filter_changed(self) -> None:
+        """用户点选/取消标签：立即重建主列表（不影响迷你窗与全量历史）。"""
+        visible = self._visible_news()
+        self._unread_ids &= {n.get("id") for n in visible}
+        self.news_list.set_items(visible, unread_ids=self._unread_ids)
+        self._reset_search_state()
+        if self.search_widget.isVisible() and self.search_input.text():
+            self.perform_search(self.search_input.text())
+        self._show_empty_hint()
+        self._refresh_counts()
+        self._sync_older_button()
 
     def set_focus_only(self, enabled: bool, save: bool = True) -> None:
         """切换「仅焦点 / 全部」，同步刷新主列表、迷你窗、标题栏与配置。"""
@@ -902,6 +949,7 @@ class MainWindow(QMainWindow):
 
         self.all_news_history = []
         self._unread_ids.clear()
+        self._sync_tag_bar()
         self.older_page = 2
         self._has_more_older = True
         self._data_gen += 1
@@ -928,6 +976,15 @@ class MainWindow(QMainWindow):
             self.news_list.set_empty_text(f"抓取失败\n{self._last_error}\n\n点击右上角刷新重试")
         elif not self._has_fetched_once:
             self.news_list.set_empty_text("正在连接新浪财经…")
+        elif self.tag_filter_bar.selected_tags():
+            if self.focus_only and self.all_news_history:
+                self.news_list.set_empty_text(
+                    "暂无符合所选标签的焦点快讯\n可调整标签、切到「全部」或关闭仅焦点"
+                )
+            else:
+                self.news_list.set_empty_text(
+                    "所选标签下暂无快讯\n点「全部」可查看所有标签"
+                )
         elif self.focus_only and self.all_news_history:
             self.news_list.set_empty_text("暂无焦点快讯\n切到「全部」可查看全部快讯")
         else:
